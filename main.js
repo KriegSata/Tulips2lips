@@ -36,16 +36,18 @@
     GLYPH_INDEX[c] = i;
   });
 
-  // Color palette
+  // Color palette (velvet crimson-plum shadows, vivid rose-coral midtones, pearl-blush rims, molten gold heart)
   const PALETTE = {
-    base: [142, 32, 78],
-    mid: [232, 92, 146],
-    tip: [255, 214, 232],
-    rim: [255, 250, 254],
-    stamen: [255, 214, 72],
-    calyx: [224, 206, 78],
-    stem: [148, 194, 86],
-    leaf: [108, 168, 76],
+    shadow: [88, 14, 62],
+    base: [152, 22, 78],
+    mid: [248, 76, 138],
+    tip: [255, 212, 230],
+    rim: [255, 250, 253],
+    stamenBase: [238, 140, 26],
+    stamen: [255, 226, 96],
+    calyx: [212, 224, 96],
+    stem: [122, 198, 92],
+    leaf: [68, 152, 82],
     title: [244, 232, 254],
     titleAccent: [255, 196, 224],
   };
@@ -252,7 +254,8 @@
     scale,
     centerCol,
     centerRow,
-    emissive = 0
+    emissive = 0,
+    subsurface = false
   ) {
     const rx = x * camCosY + z * camSinY;
     const rz = -x * camSinY + z * camCosY;
@@ -283,28 +286,40 @@
     const nny = pny * invLen;
     const nnz = pnz * invLen;
 
-    // Two-sided lighting + soft rim glow
+    // Two-sided lighting + soft rim glow + subtle subsurface wrap
     const dotL = nnx * -0.32 + nny * 0.62 + nnz * 0.72;
     const diff = dotL < 0 ? -dotL : dotL;
     const absZ = nnz < 0 ? -nnz : nnz;
-    const rim = Math.pow(1 - absZ, 2.1) * 0.52;
+    const rim = Math.pow(1 - absZ, 2.0) * 0.54;
     const dotH = nnx * 0.1 + nny * 0.55 + nnz * 0.82;
-    const spec = dotH > 0 ? Math.pow(dotH, 7) * 0.38 : 0;
+    const spec = dotH > 0 ? Math.pow(dotH, 7) * 0.4 : 0;
 
-    let lum = 0.18 + diff * 0.7 + rim + spec + emissive;
+    let lum = 0.16 + diff * 0.72 + rim + spec + emissive;
     if (lum < 0) lum = 0;
     else if (lum > 1) lum = 1;
     out.lum = lum;
 
-    let hiMix = (lum - 0.66) * 1.65;
+    let hiMix = (lum - 0.64) * 1.7;
     if (hiMix < 0) hiMix = 0;
-    else if (hiMix > 0.8) hiMix = 0.8;
-    const shade = 0.45 + 0.65 * lum;
+    else if (hiMix > 0.82) hiMix = 0.82;
+    const shade = 0.4 + 0.72 * lum;
     const invHi = 1 - hiMix;
 
-    out.r = r0 * shade * invHi + 255 * hiMix;
-    out.g = g0 * shade * invHi + 248 * hiMix;
-    out.b = b0 * shade * invHi + 252 * hiMix;
+    let sr = r0 * shade;
+    let sg = g0 * shade;
+    let sb = b0 * shade;
+
+    // Shift deep petal shadows toward rich velvet crimson-plum instead of flat muddy maroon
+    if (subsurface && lum < 0.58) {
+      const sMix = (0.58 - lum) * 0.88;
+      sr = lerp(sr, PALETTE.shadow[0] * (0.65 + 0.7 * lum), sMix);
+      sg = lerp(sg, PALETTE.shadow[1] * (0.65 + 0.7 * lum), sMix);
+      sb = lerp(sb, PALETTE.shadow[2] * (0.65 + 0.7 * lum), sMix);
+    }
+
+    out.r = sr * invHi + 255 * hiMix;
+    out.g = sg * invHi + 247 * hiMix;
+    out.b = sb * invHi + 252 * hiMix;
   }
 
   function makeVertexPool(count) {
@@ -562,15 +577,15 @@
       rasterizeGrid(leafVerts, LEAF_U, LEAF_W, LEAF_RAMP);
     }
 
-    // 4. Solid luminous golden-amber tulip heart (pistil & stamens) in the exact center
+    // 4. Solid luminous molten-gold & amber tulip heart (pistil & stamens) in the exact center
     for (let i = 0; i <= CORE_STEPS_Y; i++) {
       const u = i / CORE_STEPS_Y;
       const rCore = Math.sin(Math.pow(u, 0.7) * Math.PI) * (0.18 + bloom * 0.12);
       const yCore = -0.52 + u * (0.68 + bloom * 0.14);
-      const ct = smoothstep(0.1, 0.75, u);
-      const cr = lerp(palette.base[0], palette.stamen[0], ct);
-      const cg = lerp(palette.base[1], palette.stamen[1], ct);
-      const cb = lerp(palette.base[2], palette.stamen[2], ct);
+      const ct = smoothstep(0.08, 0.82, u);
+      const cr = lerp(palette.stamenBase[0], palette.stamen[0], ct);
+      const cg = lerp(palette.stamenBase[1], palette.stamen[1], ct);
+      const cb = lerp(palette.stamenBase[2], palette.stamen[2], ct);
       const rowOff = i * (CORE_STEPS_A + 1);
       for (let j = 0; j <= CORE_STEPS_A; j++) {
         const a = (j / CORE_STEPS_A) * Math.PI * 2;
@@ -582,7 +597,7 @@
         const wz = nz * rCore + offsetWorldZ;
         projectVertexInto(
           coreVerts[rowOff + j],
-          wx, wy, wz, nx, 0.5, nz, cr, cg, cb, scale, centerCol, centerRow, 0.22 * bloom
+          wx, wy, wz, nx, 0.55, nz, cr, cg, cb, scale, centerCol, centerRow, 0.28 * bloom, false
         );
       }
     }
@@ -657,6 +672,13 @@
             let cr = br;
             let cg = bg;
             let cb = bb;
+            // Warm golden bounce-light from the heart onto the innermost petal bases
+            if (wi === 0 && u < 0.42 && bloom > 0.2) {
+              const goldBounce = (1 - u / 0.42) * (1 - absV * 0.5) * 0.34 * bloom;
+              cr = lerp(cr, palette.stamen[0], goldBounce);
+              cg = lerp(cg, palette.stamen[1], goldBounce);
+              cb = lerp(cb, palette.stamen[2], goldBounce);
+            }
             if (absV > 0.78 || u > 0.87) {
               const e1 = (absV - 0.78) / 0.22;
               const e2 = (u - 0.87) / 0.13;
@@ -669,7 +691,7 @@
 
             projectVertexInto(
               petalVerts[rowOff + j],
-              wx, wy, wz, nx, ny, nz, cr, cg, cb, scale, centerCol, centerRow
+              wx, wy, wz, nx, ny, nz, cr, cg, cb, scale, centerCol, centerRow, 0, true
             );
           }
         }
