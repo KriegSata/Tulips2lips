@@ -13,7 +13,7 @@
   // ASCII ramps: vertical-ribbed midtones like the reference video
   const PETAL_RAMP = ".,:;-~=+!*|I#%@";
   const LEAF_RAMP = ".,:;-=+*#%@";
-  const TITLE_RAMP = " .:+*#%@";
+  const TITLE_RAMP = ".,:;~+*#%@";
   const DUST_CRUMBLE = ["*", "+", ":", ";", "~", "-", ".", ",", "'"];
   const DUST_FINE = [".", ",", "`", "'", ":", "-"];
 
@@ -27,34 +27,18 @@
     calyx: [224, 206, 78],
     stem: [148, 194, 86],
     leaf: [108, 168, 76],
-    title: [242, 230, 252],
-  };
-
-  // 5x7 pixel bitmap font for the glowing ASCII title
-  const FONT_5X7 = {
-    A: ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
-    B: ["11110", "10001", "10001", "11110", "10001", "10001", "11110"],
-    D: ["11110", "10001", "10001", "10001", "10001", "10001", "11110"],
-    E: ["11111", "10000", "10000", "11110", "10000", "10000", "11111"],
-    I: ["01110", "00100", "00100", "00100", "00100", "00100", "01110"],
-    L: ["10000", "10000", "10000", "10000", "10000", "10000", "11111"],
-    O: ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
-    P: ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
-    S: ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
-    T: ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
-    U: ["10001", "10001", "10001", "10001", "10001", "10001", "01110"],
-    V: ["10001", "10001", "10001", "10001", "10001", "01010", "00100"],
-    Y: ["10001", "10001", "01010", "00100", "00100", "00100", "00100"],
-    " ": ["000", "000", "000", "000", "000", "000", "000"],
+    title: [244, 232, 254],
+    titleAccent: [255, 196, 224],
   };
 
   // Animation timeline (seconds)
-  const LOOP_DURATION = 11.4;
-  const T_TITLE_END = 1.6;
-  const T_BLOOM_START = 1.15;
-  const T_WIND_START = 6.0;
-  const T_WIND_END = 9.4;
-  const T_TITLE_IN_START = 8.4;
+  const LOOP_DURATION = 12.2;
+  const T_TITLE_HOLD = 1.05;
+  const T_TITLE_END = 1.95;
+  const T_BLOOM_START = 1.35;
+  const T_WIND_START = 6.2;
+  const T_WIND_END = 9.5;
+  const T_TITLE_IN_START = 8.2;
 
   let animTime = 0;
   let lastTs = 0;
@@ -514,62 +498,183 @@
     }
   }
 
-  // Render glowing block-ASCII title ("I LOVE YOU BADET") into the center of the grid
-  function renderTitle(alpha, time, palette, revealProgress = 1) {
-    if (alpha <= 0.01) return;
-    const text = "I LOVE YOU BADET";
-    const scaleX = 2;
-    const scaleY = 2;
-    const letterGap = 2;
+  // Build an aspect-corrected high-res serif typography particle mask for "I love you / Badet"
+  function buildTitleCells() {
+    const maskCanvas = document.createElement("canvas");
+    maskCanvas.width = COLS;
+    maskCanvas.height = ROWS;
+    const mctx = maskCanvas.getContext("2d");
 
-    let totalW = 0;
-    for (let li = 0; li < text.length; li++) {
-      const glyph = FONT_5X7[text[li]];
-      if (!glyph) continue;
-      totalW += glyph[0].length * scaleX;
-      if (li < text.length - 1) totalW += letterGap;
-    }
+    const cellAspect = 0.56;
+    const logicalW = COLS * cellAspect;
+    const centerX = logicalW * 0.5;
 
-    const totalH = 7 * scaleY;
-    const startCol = Math.floor((COLS - totalW) * 0.5);
-    const startRow = Math.floor((ROWS - totalH) * 0.5);
+    const lines = [
+      {
+        text: "I love you",
+        y: ROWS * 0.39,
+        font: 'italic 600 18px "Palatino Linotype", "Book Antiqua", Georgia, serif',
+        lineIdx: 0,
+      },
+      {
+        text: "Badet",
+        y: ROWS * 0.65,
+        font: 'italic 700 26px "Palatino Linotype", "Book Antiqua", Georgia, serif',
+        lineIdx: 1,
+      },
+    ];
 
-    let cursorX = startCol;
-    for (let li = 0; li < text.length; li++) {
-      const glyph = FONT_5X7[text[li]];
-      if (!glyph) continue;
-      const gw = glyph[0].length;
+    const cells = [];
 
-      for (let gy = 0; gy < 7; gy++) {
-        for (let px = 0; px < gw; px++) {
-          if (glyph[gy][px] !== "1") continue;
+    for (const line of lines) {
+      mctx.setTransform(1, 0, 0, 1, 0, 0);
+      mctx.clearRect(0, 0, COLS, ROWS);
+      mctx.setTransform(1 / cellAspect, 0, 0, 1, 0, 0);
+      mctx.fillStyle = "#fff";
+      mctx.font = line.font;
+      mctx.textAlign = "center";
+      mctx.textBaseline = "middle";
+      mctx.fillText(line.text, centerX, line.y);
 
-          for (let sy = 0; sy < scaleY; sy++) {
-            for (let sx = 0; sx < scaleX; sx++) {
-              const col = cursorX + px * scaleX + sx;
-              const row = startRow + gy * scaleY + sy;
-              if (col < 0 || col >= COLS || row < 0 || row >= ROWS) continue;
+      const data = mctx.getImageData(0, 0, COLS, ROWS).data;
+      let minC = COLS;
+      let maxC = 0;
+      const raw = [];
 
-              const normX = (col - startCol) / totalW;
-              if (normX > revealProgress) continue;
-
-              const idx = row * COLS + col;
-              const shimmer = 0.78 + 0.22 * Math.sin(time * 5.2 + col * 0.35 + row * 0.7);
-              const lum = clamp(alpha * shimmer, 0, 1);
-              const cIdx = Math.min(TITLE_RAMP.length - 1, Math.floor(lum * (TITLE_RAMP.length - 1)));
-              const ch = TITLE_RAMP[cIdx];
-              if (ch === " ") continue;
-
-              charBuf[idx] = ch;
-              brightBuf[idx] = lum;
-              rBuf[idx] = palette.title[0] * lum;
-              gBuf[idx] = palette.title[1] * lum;
-              bBuf[idx] = palette.title[2] * lum;
-            }
-          }
+      for (let row = 0; row < ROWS; row++) {
+        for (let col = 0; col < COLS; col++) {
+          const a = data[(row * COLS + col) * 4 + 3] / 255;
+          if (a < 0.16) continue;
+          if (col < minC) minC = col;
+          if (col > maxC) maxC = col;
+          raw.push({ col, row, a });
         }
       }
-      cursorX += gw * scaleX + letterGap;
+
+      const spanC = Math.max(1, maxC - minC);
+      for (const item of raw) {
+        const idx = item.row * COLS + item.col;
+        cells.push({
+          col: item.col,
+          row: item.row,
+          alpha: item.a,
+          lineIdx: line.lineIdx,
+          normX: (item.col - minC) / spanC,
+          randA: cellRandA[idx],
+          randB: cellRandB[idx],
+        });
+      }
+    }
+
+    return cells;
+  }
+
+  const titleCells = buildTitleCells();
+
+  // Render glowing serif ASCII title ("I love you / Badet") with stardust-coalesce reveal & inward dissolve
+  function renderTitle(mode, progress, time, palette) {
+    // mode: "in" (coalesce from stardust), "hold" (settled gleaming), "out" (dissolve gently into the bud)
+    const sheenPhase = (time / LOOP_DURATION) * Math.PI * 4;
+    const rampMax = TITLE_RAMP.length - 1;
+
+    const plotTitleCell = (col, row, ch, r, g, b, bright) => {
+      if (col < 0 || col >= COLS || row < 0 || row >= ROWS || bright <= 0.03) return;
+      const idx = row * COLS + col;
+      if (bright >= brightBuf[idx]) {
+        charBuf[idx] = ch;
+        rBuf[idx] = r;
+        gBuf[idx] = g;
+        bBuf[idx] = b;
+        brightBuf[idx] = bright;
+      }
+    };
+
+    for (let i = 0; i < titleCells.length; i++) {
+      const c = titleCells[i];
+      const baseColor = c.lineIdx === 1 ? palette.titleAccent : palette.title;
+
+      // Subtle diagonal shimmer gliding across the serif curves (seamless across loop wrap)
+      const wave = 0.84 + 0.16 * Math.sin(sheenPhase - c.col * 0.075 + c.row * 0.12);
+
+      if (mode === "hold") {
+        const lum = clamp(c.alpha * wave, 0, 1);
+        const ch = TITLE_RAMP[Math.min(rampMax, Math.floor(lum * rampMax))];
+        plotTitleCell(
+          c.col,
+          c.row,
+          ch,
+          baseColor[0] * lum,
+          baseColor[1] * lum,
+          baseColor[2] * lum,
+          lum
+        );
+        continue;
+      }
+
+      if (mode === "in") {
+        // Line 0 ("I love you") coalesces left-to-right first; Line 1 ("Badet") follows with a gentle stagger
+        const lineOffset = c.lineIdx === 0 ? 0.0 : 0.24;
+        const startAt = lineOffset + c.normX * 0.42 + c.randA * 0.1;
+        const localT = clamp((progress - startAt) / 0.26, 0, 1);
+        if (localT <= 0.01) continue;
+
+        // Smooth ease-out landing from swirling stardust specks
+        const ease = 1 - Math.pow(1 - localT, 3);
+        const scatter = 1 - ease;
+
+        // Drift in gently from left/below along a soft curve
+        const driftX = -scatter * (16 + c.randA * 18) + Math.sin(localT * 6 + c.randB * 6.28) * scatter * 3.5;
+        const driftY = scatter * (5 + (c.randB - 0.5) * 14);
+
+        const col = Math.round(c.col + driftX);
+        const row = Math.round(c.row + driftY);
+
+        // Luminous catch-light glint as each grain locks into the letterform
+        const glint = Math.sin(localT * Math.PI) * 0.45 * (0.4 + 0.6 * c.randB);
+        const lum = clamp((c.alpha * ease * wave + glint * c.alpha) * smoothstep(0, 0.25, localT), 0, 1);
+
+        let ch;
+        if (localT < 0.38) {
+          ch = DUST_FINE[Math.floor(c.randA * DUST_FINE.length)];
+        } else if (localT < 0.72) {
+          ch = DUST_CRUMBLE[Math.floor((1 - localT) * DUST_CRUMBLE.length)];
+        } else {
+          ch = TITLE_RAMP[Math.min(rampMax, Math.floor(lum * rampMax))];
+        }
+
+        const r = lerp(baseColor[0], 255, glint) * lum;
+        const g = lerp(baseColor[1], 246, glint) * lum;
+        const b = lerp(baseColor[2], 255, glint) * lum;
+        plotTitleCell(col, row, ch, r, g, b, lum);
+        continue;
+      }
+
+      // mode === "out": gently gather & dissolve into shimmering light toward the blooming bud center
+      const distFromEdge = 1 - Math.abs(c.normX - 0.5) * 2;
+      const startAt = (1 - distFromEdge) * 0.22 + c.randA * 0.14;
+      const localT = clamp((progress - startAt) / 0.62, 0, 1);
+      if (localT >= 1) continue;
+
+      const pull = Math.pow(localT, 1.8);
+      const col = Math.round(lerp(c.col, COLS * 0.5, pull * 0.42) + (c.randA - 0.5) * pull * 8);
+      const row = Math.round(lerp(c.row, ROWS * 0.51, pull * 0.42) + (c.randB - 0.5) * pull * 6);
+
+      const fade = Math.pow(1 - localT, 1.35);
+      const spark = Math.sin(localT * Math.PI) * 0.25 * c.randB;
+      const lum = clamp((c.alpha * wave + spark) * fade, 0, 1);
+      if (lum <= 0.04) continue;
+
+      const ch =
+        localT > 0.55
+          ? DUST_FINE[Math.floor(c.randB * DUST_FINE.length)]
+          : localT > 0.22
+          ? DUST_CRUMBLE[Math.floor(localT * DUST_CRUMBLE.length)]
+          : TITLE_RAMP[Math.min(rampMax, Math.floor(lum * rampMax))];
+
+      const r = lerp(baseColor[0], 255, pull * 0.35) * lum;
+      const g = lerp(baseColor[1], 210, pull * 0.35) * lum;
+      const b = lerp(baseColor[2], 235, pull * 0.35) * lum;
+      plotTitleCell(col, row, ch, r, g, b, lum);
     }
   }
 
@@ -803,10 +908,12 @@
       dustParticles = null;
     }
 
-    // 1. Intro Title (0 .. T_TITLE_END)
-    if (t < T_TITLE_END) {
-      const fadeOut = 1 - smoothstep(T_TITLE_END - 0.5, T_TITLE_END, t);
-      renderTitle(fadeOut, t, palette, 1);
+    // 1. Intro Title Hold -> Dissolve inward into the emerging tulip bud (0 .. T_TITLE_END)
+    if (t < T_TITLE_HOLD) {
+      renderTitle("hold", 1, t, palette);
+    } else if (t < T_TITLE_END) {
+      const outProgress = clamp((t - T_TITLE_HOLD) / (T_TITLE_END - T_TITLE_HOLD), 0, 1);
+      renderTitle("out", outProgress, t, palette);
     }
 
     // 2. Blooming 3D Tulip (T_BLOOM_START .. T_WIND_START)
@@ -827,11 +934,10 @@
       renderDustBlowAway(windProgress, t, dustParticles);
     }
 
-    // 4. Outro Title Reveal (T_TITLE_IN_START .. LOOP_DURATION)
+    // 4. Outro Title Coalesce from Stardust -> Hold seamlessly into loop wrap
     if (t >= T_TITLE_IN_START) {
-      const reveal = smoothstep(T_TITLE_IN_START, T_TITLE_IN_START + 1.25, t);
-      const alpha = smoothstep(T_TITLE_IN_START, T_TITLE_IN_START + 0.55, t);
-      renderTitle(alpha, t, palette, reveal);
+      const inProgress = clamp((t - T_TITLE_IN_START) / 2.6, 0, 1);
+      renderTitle(inProgress < 1 ? "in" : "hold", inProgress, t, palette);
     }
 
     // Paint to main canvas
