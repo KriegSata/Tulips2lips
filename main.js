@@ -927,10 +927,69 @@
     return { camRotY, camRotX };
   }
 
+  // Expressive bloom curve: delicate slow bud unfurl -> lush crescendo -> poised breathing hover
+  function expressiveBloom(t) {
+    const raw = smoothstep(T_BLOOM_START + 0.35, T_WIND_START - 0.7, t);
+    return Math.pow(raw, 1.18);
+  }
+
+  // Drifting ambient stardust / pollen motes (loop-seamless across LOOP_DURATION)
+  const AMBIENT_MOTES = [];
+  for (let i = 0; i < 44; i++) {
+    const s1 = Math.sin(i * 41.73 + 3.17) * 43758.5453;
+    const s2 = Math.sin(i * 91.19 + 17.43) * 24634.6345;
+    const s3 = Math.sin(i * 17.89 + 51.11) * 19372.8123;
+    const r1 = s1 - Math.floor(s1);
+    const r2 = s2 - Math.floor(s2);
+    const r3 = s3 - Math.floor(s3);
+    AMBIENT_MOTES.push({
+      x0: r1 * COLS,
+      y0: r2 * ROWS,
+      // Integer wrap speeds over LOOP_DURATION for 100% seamless looping
+      vx: (1 + Math.floor(r3 * 2)) * (COLS / LOOP_DURATION) * 0.14,
+      vy: -(r1 > 0.5 ? 1 : 0.5) * (ROWS / LOOP_DURATION) * 0.12,
+      phase: r2 * Math.PI * 2,
+      twinkleCycles: 2 + Math.floor(r3 * 3),
+      gold: r3 > 0.68,
+      ch: r1 > 0.8 ? "*" : r1 > 0.45 ? "." : ",",
+    });
+  }
+
+  function renderAmbientMotes(t, palette) {
+    // Subtle rightward breeze boost when the wind gust sweeps the flower
+    const windBoost =
+      t >= T_WIND_START && t <= T_WIND_END
+        ? Math.sin(((t - T_WIND_START) / (T_WIND_END - T_WIND_START)) * Math.PI) * 18
+        : 0;
+    const loopPhase = (t / LOOP_DURATION) * Math.PI * 2;
+
+    for (let i = 0; i < AMBIENT_MOTES.length; i++) {
+      const m = AMBIENT_MOTES[i];
+      const fx = (((m.x0 + m.vx * t + windBoost * (0.6 + (i % 5) * 0.15)) % COLS) + COLS) % COLS;
+      const fy = (((m.y0 + m.vy * t + Math.sin(loopPhase * 2 + m.phase) * 1.8) % ROWS) + ROWS) % ROWS;
+      const col = Math.floor(fx);
+      const row = Math.floor(fy);
+      if (col < 0 || col >= COLS || row < 0 || row >= ROWS) continue;
+
+      const idx = row * COLS + col;
+      if (charBuf[idx]) continue;
+
+      const twinkle = 0.25 + 0.75 * (0.5 + 0.5 * Math.sin(loopPhase * m.twinkleCycles + m.phase));
+      const lum = (0.18 + 0.26 * twinkle) * (windBoost > 1 ? 1.25 : 1);
+      const colRGB = m.gold ? palette.stamen : palette.titleAccentHigh;
+
+      charBuf[idx] = m.ch;
+      brightBuf[idx] = lum;
+      rBuf[idx] = colRGB[0] * lum;
+      gBuf[idx] = colRGB[1] * lum;
+      bBuf[idx] = colRGB[2] * lum;
+    }
+  }
+
   // Snapshot the full-bloom ASCII tulip into persistent individual dust particles
   function captureDustParticles(palette) {
     clearBuffers();
-    const bloom = smoothstep(T_BLOOM_START + 0.3, T_WIND_START - 0.5, T_WIND_START);
+    const bloom = expressiveBloom(T_WIND_START);
     const { camRotY, camRotX } = getCameraPose(T_WIND_START);
     renderTulip(bloom, T_WIND_START, palette, 0, -0.05, 0, 0, 1.08, camRotY, camRotX);
 
@@ -1150,8 +1209,8 @@
 
     // 2. Blooming 3D Tulip (T_BLOOM_START .. T_WIND_START)
     if (t >= T_BLOOM_START && t < T_WIND_START) {
-      const entryScale = 0.25 + 0.75 * smoothstep(T_BLOOM_START, T_BLOOM_START + 0.75, t);
-      const bloom = smoothstep(T_BLOOM_START + 0.3, T_WIND_START - 0.5, t);
+      const entryScale = 0.25 + 0.75 * smoothstep(T_BLOOM_START, T_BLOOM_START + 0.8, t);
+      const bloom = expressiveBloom(t);
       const { camRotY, camRotX } = getCameraPose(t);
 
       renderTulip(bloom, t, palette, 0, -0.05, 0, 0, 1.08 * entryScale, camRotY, camRotX);
@@ -1171,6 +1230,9 @@
       const inProgress = clamp((t - T_TITLE_IN_START) / 2.6, 0, 1);
       renderTitle(inProgress < 1 ? "in" : "hold", inProgress, t, palette);
     }
+
+    // 5. Drifting ambient stardust / pollen motes in empty dark space (zero overlap over flower/title)
+    renderAmbientMotes(t, palette);
 
     // Fast direct Uint32Array glyph blitting (zero fillText calls, zero string allocations)
     gridPixels.fill(0xff000000);
@@ -1235,9 +1297,9 @@
 
     ctx.imageSmoothingEnabled = true;
     ctx.globalCompositeOperation = "lighter";
-    ctx.globalAlpha = 0.34;
+    ctx.globalAlpha = 0.38;
     ctx.drawImage(glowCanvasA, offsetX, offsetY, drawW, drawH);
-    ctx.globalAlpha = 0.42;
+    ctx.globalAlpha = 0.48;
     ctx.drawImage(glowCanvasB, offsetX, offsetY, drawW, drawH);
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = "source-over";
