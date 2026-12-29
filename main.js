@@ -137,8 +137,8 @@
     brightBuf.fill(0);
   }
 
-  // Project and plot a 3D point with normal & color
-  function plot3D(
+  // Project a 3D vertex with normal & color into screen space
+  function projectVertex(
     x,
     y,
     z,
@@ -146,7 +146,6 @@
     ny,
     nz,
     rgb,
-    ramp,
     camRotY,
     camRotX,
     scale,
@@ -154,7 +153,6 @@
     centerRow,
     emissive = 0
   ) {
-    // Rotate around Y
     const cy = Math.cos(camRotY);
     const sy = Math.sin(camRotY);
     const rx = x * cy + z * sy;
@@ -165,7 +163,6 @@
     const rnz = -nx * sy + nz * cy;
     const rny = ny;
 
-    // Rotate around X
     const cx = Math.cos(camRotX);
     const sx = Math.sin(camRotX);
     const py = ry * cx - rz * sx;
@@ -174,22 +171,13 @@
     const pny = rny * cx - rnz * sx;
     const pnz = rny * sx + rnz * cx;
 
-    // Perspective projection
     const camDist = 6.0;
     const invZ = 1 / (camDist - pz);
-    if (invZ <= 0) return;
+    if (invZ <= 0) return null;
 
     const screenX = centerCol + rx * scale * invZ * 1.85;
     const screenY = centerRow - py * scale * invZ;
 
-    const col = Math.round(screenX);
-    const row = Math.round(screenY);
-    if (col < 0 || col >= COLS || row < 0 || row >= ROWS) return;
-
-    const idx = row * COLS + col;
-    if (pz <= zBuf[idx]) return;
-
-    // Normalize normal
     const nLen = Math.hypot(rnx, pny, pnz) || 1;
     const nnx = rnx / nLen;
     const nny = pny / nLen;
@@ -204,21 +192,78 @@
     const spec = Math.pow(Math.max(0, nnx * 0.1 + nny * 0.55 + nnz * 0.82), 7) * 0.38;
 
     const lum = clamp(0.18 + diff * 0.7 + rim + spec + emissive, 0, 1);
-    const charIdx = Math.min(ramp.length - 1, Math.floor(lum * (ramp.length - 1)));
-    const ch = ramp[charIdx];
-
-    zBuf[idx] = pz;
-    charBuf[idx] = ch;
-    brightBuf[idx] = lum;
-
-    // Boost highlights toward luminous white/rim
     const hiMix = clamp((lum - 0.66) * 1.65, 0, 0.8);
-    rBuf[idx] = lerp(rgb[0] * (0.45 + 0.65 * lum), 255, hiMix);
-    gBuf[idx] = lerp(rgb[1] * (0.45 + 0.65 * lum), 248, hiMix);
-    bBuf[idx] = lerp(rgb[2] * (0.45 + 0.65 * lum), 252, hiMix);
+
+    return {
+      sx: screenX,
+      sy: screenY,
+      pz,
+      lum,
+      r: lerp(rgb[0] * (0.45 + 0.65 * lum), 255, hiMix),
+      g: lerp(rgb[1] * (0.45 + 0.65 * lum), 248, hiMix),
+      b: lerp(rgb[2] * (0.45 + 0.65 * lum), 252, hiMix),
+    };
   }
 
-  // Render a single dense 3D parametric tulip
+  // Watertight solid triangle rasterizer into the ASCII Z-buffer (zero pinholes)
+  function rasterizeTriangle(v0, v1, v2, ramp) {
+    if (!v0 || !v1 || !v2) return;
+
+    const area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v2.sx - v0.sx) * (v1.sy - v0.sy);
+    if (Math.abs(area) < 1e-4) return;
+    const invArea = 1 / area;
+
+    const minX = Math.max(0, Math.floor(Math.min(v0.sx, v1.sx, v2.sx)));
+    const maxX = Math.min(COLS - 1, Math.ceil(Math.max(v0.sx, v1.sx, v2.sx)));
+    const minY = Math.max(0, Math.floor(Math.min(v0.sy, v1.sy, v2.sy)));
+    const maxY = Math.min(ROWS - 1, Math.ceil(Math.max(v0.sy, v1.sy, v2.sy)));
+
+    const rampMax = ramp.length - 1;
+
+    for (let row = minY; row <= maxY; row++) {
+      const py = row + 0.5;
+      for (let col = minX; col <= maxX; col++) {
+        const px = col + 0.5;
+
+        const w0 = ((v1.sx - px) * (v2.sy - py) - (v2.sx - px) * (v1.sy - py)) * invArea;
+        if (w0 < -1e-4) continue;
+        const w1 = ((v2.sx - px) * (v0.sy - py) - (v0.sx - px) * (v2.sy - py)) * invArea;
+        if (w1 < -1e-4) continue;
+        const w2 = 1 - w0 - w1;
+        if (w2 < -1e-4) continue;
+
+        const pz = w0 * v0.pz + w1 * v1.pz + w2 * v2.pz;
+        const idx = row * COLS + col;
+        if (pz <= zBuf[idx]) continue;
+
+        const lum = clamp(w0 * v0.lum + w1 * v1.lum + w2 * v2.lum, 0, 1);
+        zBuf[idx] = pz;
+        charBuf[idx] = ramp[Math.min(rampMax, Math.floor(lum * rampMax))];
+        brightBuf[idx] = lum;
+        rBuf[idx] = w0 * v0.r + w1 * v1.r + w2 * v2.r;
+        gBuf[idx] = w0 * v0.g + w1 * v1.g + w2 * v2.g;
+        bBuf[idx] = w0 * v0.b + w1 * v1.b + w2 * v2.b;
+      }
+    }
+  }
+
+  function rasterizeGrid(verts, uCount, vCount, ramp) {
+    const stride = vCount + 1;
+    for (let i = 0; i < uCount; i++) {
+      const rowOff = i * stride;
+      const nextOff = (i + 1) * stride;
+      for (let j = 0; j < vCount; j++) {
+        const v00 = verts[rowOff + j];
+        const v01 = verts[rowOff + j + 1];
+        const v10 = verts[nextOff + j];
+        const v11 = verts[nextOff + j + 1];
+        rasterizeTriangle(v00, v10, v11, ramp);
+        rasterizeTriangle(v00, v11, v01, ramp);
+      }
+    }
+  }
+
+  // Render a single watertight 3D parametric tulip
   function renderTulip(
     bloom,
     time,
@@ -244,138 +289,112 @@
       return [tx + offsetWorldX, ty + offsetWorldY, lz + offsetWorldZ];
     }
 
-    // 1. Stem (gracefully curved cylinder)
-    const stemSteps = 68;
-    const stemRadSteps = 24;
+    // 1. Stem (watertight cylinder mesh)
+    const stemSteps = 20;
+    const stemRadSteps = 12;
+    const stemVerts = new Array((stemSteps + 1) * (stemRadSteps + 1));
     for (let i = 0; i <= stemSteps; i++) {
       const v = i / stemSteps;
       const sy = -1.78 + v * 1.24;
       const bendX = Math.sin(v * Math.PI * 0.85) * 0.05 * Math.sin(time * 0.7);
       const radius = lerp(0.085, 0.062, v);
+      const col = lerpColor(palette.leaf, palette.stem, v);
 
-      for (let j = 0; j < stemRadSteps; j++) {
+      for (let j = 0; j <= stemRadSteps; j++) {
         const a = (j / stemRadSteps) * Math.PI * 2;
         const nx = Math.cos(a);
         const nz = Math.sin(a);
         const [wx, wy, wz] = toWorld(bendX + nx * radius, sy, nz * radius);
-        const col = lerpColor(palette.leaf, palette.stem, v);
-        plot3D(wx, wy, wz, nx, 0.1, nz, col, LEAF_RAMP, camRotY, camRotX, scale, centerCol, centerRow);
+        stemVerts[i * (stemRadSteps + 1) + j] = projectVertex(
+          wx, wy, wz, nx, 0.1, nz, col, camRotY, camRotX, scale, centerCol, centerRow
+        );
       }
     }
+    rasterizeGrid(stemVerts, stemSteps, stemRadSteps, LEAF_RAMP);
 
-    // 2. Golden-green calyx/sepals cradling the base of the tulip (like 00:01-00:02 in the video)
+    // 2. Golden-green calyx/sepals cradling the base of the tulip
+    const calyxU = 12;
+    const calyxV = 10;
+    const calyxVerts = new Array((calyxU + 1) * (calyxV + 1));
     for (let s = 0; s < 3; s++) {
       const a = (s / 3) * Math.PI * 2 + 0.5;
       const cosA = Math.cos(a);
       const sinA = Math.sin(a);
-      for (let i = 0; i <= 28; i++) {
-        const u = i / 28;
+      for (let i = 0; i <= calyxU; i++) {
+        const u = i / calyxU;
         const r = 0.07 + Math.sin(u * Math.PI * 0.75) * (0.28 + bloom * 0.14);
         const y = -0.62 + u * 0.34;
         const halfW = Math.sin(Math.pow(u, 0.65) * Math.PI) * 0.24;
-        for (let j = 0; j <= 22; j++) {
-          const v = (j / 22) * 2 - 1;
+        const col = lerpColor(palette.stem, palette.calyx, u * 0.8 + 0.2);
+        for (let j = 0; j <= calyxV; j++) {
+          const v = (j / calyxV) * 2 - 1;
           const lx = r * cosA - v * halfW * sinA;
           const lz = r * sinA + v * halfW * cosA;
           const [wx, wy, wz] = toWorld(lx, y, lz);
-          const col = lerpColor(palette.stem, palette.calyx, u * 0.8 + 0.2);
-          plot3D(
-            wx,
-            wy,
-            wz,
-            cosA * 0.7,
-            -0.35,
-            sinA * 0.7,
-            col,
-            LEAF_RAMP,
-            camRotY,
-            camRotX,
-            scale,
-            centerCol,
-            centerRow,
-            0.12
+          calyxVerts[i * (calyxV + 1) + j] = projectVertex(
+            wx, wy, wz, cosA * 0.7, -0.35, sinA * 0.7, col, camRotY, camRotX, scale, centerCol, centerRow, 0.12
           );
         }
       }
+      rasterizeGrid(calyxVerts, calyxU, calyxV, LEAF_RAMP);
     }
 
     // 3. Two sweeping tulip leaves rising cleanly from the lower stem
+    const leafU = 18;
+    const leafW = 10;
+    const leafVerts = new Array((leafU + 1) * (leafW + 1));
     for (let l = 0; l < 2; l++) {
       const leafAngle = l === 0 ? 0.15 : Math.PI - 0.15;
       const cosA = Math.cos(leafAngle);
       const sinA = Math.sin(leafAngle);
-      const uSteps = 62;
-      const wSteps = 28;
 
-      for (let i = 0; i <= uSteps; i++) {
-        const u = i / uSteps;
+      for (let i = 0; i <= leafU; i++) {
+        const u = i / leafU;
         const archR = 0.07 + Math.pow(u, 1.05) * (0.64 + bloom * 0.14);
         const archY = -1.62 + u * 1.44 - Math.pow(u, 2.2) * 0.32;
         const halfWidth = Math.sin(Math.pow(u, 0.7) * Math.PI) * 0.24;
+        const col = lerpColor(palette.leaf, palette.stem, u * 0.65 + 0.25);
 
-        for (let j = 0; j <= wSteps; j++) {
-          const w = (j / wSteps) * 2 - 1;
+        for (let j = 0; j <= leafW; j++) {
+          const w = (j / leafW) * 2 - 1;
           const cup = (1 - w * w) * 0.06;
           const rad = archR - cup;
           const lx = rad * cosA - w * halfWidth * sinA;
           const lz = rad * sinA + w * halfWidth * cosA;
           const [wx, wy, wz] = toWorld(lx, archY, lz);
-          const col = lerpColor(palette.leaf, palette.stem, u * 0.65 + 0.25);
-          plot3D(
-            wx,
-            wy,
-            wz,
-            cosA * 0.6 - w * sinA * 0.4,
-            0.55,
-            sinA * 0.6 + w * cosA * 0.4,
-            col,
-            LEAF_RAMP,
-            camRotY,
-            camRotX,
-            scale,
-            centerCol,
-            centerRow
+          leafVerts[i * (leafW + 1) + j] = projectVertex(
+            wx, wy, wz,
+            cosA * 0.6 - w * sinA * 0.4, 0.55, sinA * 0.6 + w * cosA * 0.4,
+            col, camRotY, camRotX, scale, centerCol, centerRow
           );
         }
       }
+      rasterizeGrid(leafVerts, leafU, leafW, LEAF_RAMP);
     }
 
     // 4. Solid luminous golden-amber tulip heart (pistil & stamens) in the exact center
-    const coreStepsY = 34;
-    const coreStepsA = 30;
+    const coreStepsY = 14;
+    const coreStepsA = 16;
+    const coreVerts = new Array((coreStepsY + 1) * (coreStepsA + 1));
     for (let i = 0; i <= coreStepsY; i++) {
       const u = i / coreStepsY;
-      const rCore = Math.sin(Math.pow(u, 0.7) * Math.PI) * (0.2 + bloom * 0.12);
-      const yCore = -0.52 + u * (0.72 + bloom * 0.14);
-      for (let j = 0; j < coreStepsA; j++) {
+      const rCore = Math.sin(Math.pow(u, 0.7) * Math.PI) * (0.18 + bloom * 0.12);
+      const yCore = -0.52 + u * (0.68 + bloom * 0.14);
+      const col = lerpColor(palette.base, palette.stamen, smoothstep(0.1, 0.75, u));
+      for (let j = 0; j <= coreStepsA; j++) {
         const a = (j / coreStepsA) * Math.PI * 2;
         const nx = Math.cos(a);
         const nz = Math.sin(a);
         const [wx, wy, wz] = toWorld(nx * rCore, yCore, nz * rCore);
-        const col = lerpColor(palette.base, palette.stamen, smoothstep(0.1, 0.75, u));
-        plot3D(
-          wx,
-          wy,
-          wz,
-          nx,
-          0.5,
-          nz,
-          col,
-          PETAL_RAMP,
-          camRotY,
-          camRotX,
-          scale,
-          centerCol,
-          centerRow,
-          0.22 * bloom
+        coreVerts[i * (coreStepsA + 1) + j] = projectVertex(
+          wx, wy, wz, nx, 0.5, nz, col, camRotY, camRotX, scale, centerCol, centerRow, 0.22 * bloom
         );
       }
     }
+    rasterizeGrid(coreVerts, coreStepsY, coreStepsA, PETAL_RAMP);
 
-    // 5. Three concentric whorls of broad, densely sampled tulip petals (9 overlapping petals total)
-    // This keeps the unmistakable tulip cup silhouette while ensuring the center is rich, layered, and gap-free.
+    // 5. Three concentric whorls of watertight tulip petals (9 overlapping petals total)
     const whorls = [
-      // Inner core cup (stays upright and snug around the center so there is NEVER a hollow gap)
       {
         count: 3,
         angleOffset: 0.35,
@@ -388,7 +407,6 @@
         bloomEnd: 1.0,
         bellyScale: 0.32,
       },
-      // Middle classic tulip whorl (3 lush cupped petals)
       {
         count: 3,
         angleOffset: 0.35 + Math.PI / 3,
@@ -401,7 +419,6 @@
         bloomEnd: 0.96,
         bellyScale: 0.42,
       },
-      // Outer blooming whorl (3 broad petals that unfurl gracefully)
       {
         count: 3,
         angleOffset: 0.35 + (Math.PI * 2) / 9,
@@ -416,8 +433,9 @@
       },
     ];
 
-    const uSteps = 86;
-    const vSteps = 70;
+    const uSteps = 26;
+    const vSteps = 20;
+    const petalVerts = new Array((uSteps + 1) * (vSteps + 1));
 
     for (const whorl of whorls) {
       const localBloom = smoothstep(whorl.bloomStart, whorl.bloomEnd, bloom);
@@ -430,8 +448,6 @@
 
         for (let i = 0; i <= uSteps; i++) {
           const u = i / uSteps;
-
-          // Classic tulip profile: round cupped belly, gentle inward tuck when bud, lush flare when open
           const belly = Math.sin(u * Math.PI * 0.92);
           const flare = Math.pow(u, 1.55) * openFactor;
           const budTuck = (1 - localBloom) * Math.pow(u, 2.1) * 0.24;
@@ -442,15 +458,19 @@
             flare * 0.56 -
             budTuck;
           const yCenter = -0.54 + u * whorl.height * lerp(1.0, 0.86, localBloom * 0.55);
-
-          // Broad rounded tulip petal width so neighbors overlap seamlessly
           const widthProfile = Math.sin(Math.pow(u, 0.62) * Math.PI) * whorl.width;
+
+          let baseCol;
+          if (u < 0.42) {
+            baseCol = lerpColor(palette.base, palette.mid, u / 0.42);
+          } else {
+            baseCol = lerpColor(palette.mid, palette.tip, (u - 0.42) / 0.58);
+          }
 
           for (let j = 0; j <= vSteps; j++) {
             const v = (j / vSteps) * 2 - 1;
             const absV = Math.abs(v);
 
-            // Deep spoon-shaped cupping wraps around the flower center
             const cupDepth = (1 - v * v) * (0.24 + (1 - localBloom) * 0.08) * Math.sin(u * Math.PI);
             const edgeCurl = Math.pow(absV, 2.4) * 0.05 * localBloom * u;
             const vein = Math.cos(v * Math.PI * 6) * 0.008;
@@ -468,20 +488,18 @@
 
             const [wx, wy, wz] = toWorld(lx, ly, lz);
 
-            let col;
-            if (u < 0.42) {
-              col = lerpColor(palette.base, palette.mid, u / 0.42);
-            } else {
-              col = lerpColor(palette.mid, palette.tip, (u - 0.42) / 0.58);
-            }
+            let col = baseCol;
             if (absV > 0.78 || u > 0.87) {
               const edgeT = Math.max((absV - 0.78) / 0.22, (u - 0.87) / 0.13);
               col = lerpColor(col, palette.rim, clamp(edgeT * 0.78, 0, 0.86));
             }
 
-            plot3D(wx, wy, wz, nx, ny, nz, col, PETAL_RAMP, camRotY, camRotX, scale, centerCol, centerRow);
+            petalVerts[i * (vSteps + 1) + j] = projectVertex(
+              wx, wy, wz, nx, ny, nz, col, camRotY, camRotX, scale, centerCol, centerRow
+            );
           }
         }
+        rasterizeGrid(petalVerts, uSteps, vSteps, PETAL_RAMP);
       }
     }
   }
