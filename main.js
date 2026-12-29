@@ -32,12 +32,19 @@
 
   // 5x7 pixel bitmap font for the glowing ASCII title
   const FONT_5X7 = {
-    T: ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
-    U: ["10001", "10001", "10001", "10001", "10001", "10001", "01110"],
-    L: ["10000", "10000", "10000", "10000", "10000", "10000", "11111"],
+    A: ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+    B: ["11110", "10001", "10001", "11110", "10001", "10001", "11110"],
+    D: ["11110", "10001", "10001", "10001", "10001", "10001", "11110"],
+    E: ["11111", "10000", "10000", "11110", "10000", "10000", "11111"],
     I: ["01110", "00100", "00100", "00100", "00100", "00100", "01110"],
+    L: ["10000", "10000", "10000", "10000", "10000", "10000", "11111"],
+    O: ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
     P: ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
     S: ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
+    T: ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
+    U: ["10001", "10001", "10001", "10001", "10001", "10001", "01110"],
+    V: ["10001", "10001", "10001", "10001", "10001", "01010", "00100"],
+    Y: ["10001", "10001", "01010", "00100", "00100", "00100", "00100"],
     " ": ["000", "000", "000", "000", "000", "000", "000"],
   };
 
@@ -507,31 +514,39 @@
     }
   }
 
-  // Render glowing block-ASCII title ("TULIPS") into the center of the grid
+  // Render glowing block-ASCII title ("I LOVE YOU BADET") into the center of the grid
   function renderTitle(alpha, time, palette, revealProgress = 1) {
     if (alpha <= 0.01) return;
-    const text = "TULIPS";
-    const scaleX = 3;
-    const scaleY = 3;
-    const letterGap = 5;
+    const text = "I LOVE YOU BADET";
+    const scaleX = 2;
+    const scaleY = 2;
+    const letterGap = 2;
 
-    const totalW = text.length * (5 * scaleX + letterGap) - letterGap;
+    let totalW = 0;
+    for (let li = 0; li < text.length; li++) {
+      const glyph = FONT_5X7[text[li]];
+      if (!glyph) continue;
+      totalW += glyph[0].length * scaleX;
+      if (li < text.length - 1) totalW += letterGap;
+    }
+
     const totalH = 7 * scaleY;
     const startCol = Math.floor((COLS - totalW) * 0.5);
     const startRow = Math.floor((ROWS - totalH) * 0.5);
 
+    let cursorX = startCol;
     for (let li = 0; li < text.length; li++) {
       const glyph = FONT_5X7[text[li]];
       if (!glyph) continue;
-      const gx = startCol + li * (5 * scaleX + letterGap);
+      const gw = glyph[0].length;
 
       for (let gy = 0; gy < 7; gy++) {
-        for (let px = 0; px < 5; px++) {
+        for (let px = 0; px < gw; px++) {
           if (glyph[gy][px] !== "1") continue;
 
           for (let sy = 0; sy < scaleY; sy++) {
             for (let sx = 0; sx < scaleX; sx++) {
-              const col = gx + px * scaleX + sx;
+              const col = cursorX + px * scaleX + sx;
               const row = startRow + gy * scaleY + sy;
               if (col < 0 || col >= COLS || row < 0 || row >= ROWS) continue;
 
@@ -554,6 +569,7 @@
           }
         }
       }
+      cursorX += gw * scaleX + letterGap;
     }
   }
 
