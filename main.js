@@ -14,6 +14,8 @@
   const PETAL_RAMP = ".,:;-~=+!*|I#%@";
   const LEAF_RAMP = ".,:;-=+*#%@";
   const TITLE_RAMP = " .:+*#%@";
+  const DUST_CRUMBLE = ["*", "+", ":", ";", "~", "-", ".", ",", "'"];
+  const DUST_FINE = [".", ",", "`", "'", ":", "-"];
 
   // Color palette
   const PALETTE = {
@@ -40,15 +42,16 @@
   };
 
   // Animation timeline (seconds)
-  const LOOP_DURATION = 10.6;
+  const LOOP_DURATION = 11.4;
   const T_TITLE_END = 1.6;
   const T_BLOOM_START = 1.15;
-  const T_WIND_START = 6.2;
-  const T_WIND_END = 8.6;
-  const T_TITLE_IN_START = 7.6;
+  const T_WIND_START = 6.0;
+  const T_WIND_END = 9.4;
+  const T_TITLE_IN_START = 8.4;
 
   let animTime = 0;
   let lastTs = 0;
+  let dustParticles = null;
 
   // Buffers for ASCII rasterization
   const size = COLS * ROWS;
@@ -554,16 +557,31 @@
     }
   }
 
-  // Apply left-to-right wind sweep dissolve effect (like 00:05-00:06 in the video)
-  function applyWindSweep(windProgress) {
-    if (windProgress <= 0) return;
+  // Smooth organic 2D noise for fracture ribbons and swirling wind currents
+  function organicNoise(x, y) {
+    const n1 = Math.sin(x * 0.085 + y * 0.06) * Math.cos(y * 0.095 - x * 0.04);
+    const n2 = Math.sin(x * 0.19 - y * 0.14 + 1.7) * 0.5;
+    const n3 = Math.cos(x * 0.31 + y * 0.27 - 0.8) * 0.25;
+    return clamp((n1 + n2 + n3) * 0.4 + 0.5, 0, 1);
+  }
 
-    const newChar = new Array(size).fill("");
-    const newR = new Uint8ClampedArray(size);
-    const newG = new Uint8ClampedArray(size);
-    const newB = new Uint8ClampedArray(size);
-    const newBright = new Float32Array(size);
+  // Camera pose helper (smoothly eases into poise right before crumbling to dust)
+  function getCameraPose(t) {
+    const u = Math.min(t, T_WIND_START) - T_BLOOM_START;
+    const damp = 1 - smoothstep(T_WIND_START - 0.85, T_WIND_START, t) * 0.35;
+    const camRotY = Math.sin(u * 0.65) * 0.42 + u * 0.16 * damp;
+    const camRotX = 0.84 + Math.sin(Math.min(t, T_WIND_START) * 0.4) * 0.06;
+    return { camRotY, camRotX };
+  }
 
+  // Snapshot the full-bloom ASCII tulip into persistent individual dust particles
+  function captureDustParticles(palette) {
+    clearBuffers();
+    const bloom = smoothstep(T_BLOOM_START + 0.3, T_WIND_START - 0.5, T_WIND_START);
+    const { camRotY, camRotX } = getCameraPose(T_WIND_START);
+    renderTulip(bloom, T_WIND_START, palette, 0, -0.05, 0, 0, 1.08, camRotY, camRotX);
+
+    const particles = [];
     for (let row = 0; row < ROWS; row++) {
       for (let col = 0; col < COLS; col++) {
         const idx = row * COLS + col;
@@ -571,47 +589,192 @@
         if (!ch) continue;
 
         const normX = col / COLS;
-        const randA = cellRandA[idx];
-        const randB = cellRandB[idx];
+        const normY = row / ROWS;
+        const rA = cellRandA[idx];
+        const rB = cellRandB[idx];
+        const cloud = organicNoise(col, row);
 
-        const waveFront = windProgress * 1.65 - 0.15;
-        const localT = clamp((waveFront - normX) * 1.45 + randA * 0.22, 0, 1);
+        // Edge cells crumble slightly earlier than dense interior cells
+        const isEdge =
+          col === 0 ||
+          col === COLS - 1 ||
+          row === 0 ||
+          row === ROWS - 1 ||
+          !charBuf[idx - 1] ||
+          !charBuf[idx + 1] ||
+          !charBuf[idx - COLS] ||
+          !charBuf[idx + COLS];
 
-        if (localT <= 0.01) {
-          newChar[idx] = ch;
-          newR[idx] = rBuf[idx];
-          newG[idx] = gBuf[idx];
-          newB[idx] = bBuf[idx];
-          newBright[idx] = brightBuf[idx];
-        } else {
-          const driftX = Math.pow(localT, 1.55) * (96 + randA * 80);
-          const driftY = (randB - 0.5) * localT * 16 + Math.sin(localT * 8 + randA * 6) * 2.2;
-          const fade = clamp(1 - Math.pow(localT, 1.35), 0, 1);
+        // Organic left-to-right + slight top-down fracture delay in [0 .. 0.44]
+        const detachDelay = clamp(
+          normX * 0.26 +
+            (1 - normY) * 0.05 +
+            cloud * 0.14 +
+            rA * 0.05 -
+            (isEdge ? 0.04 : 0),
+          0,
+          0.44
+        );
 
-          const targetCol = Math.round(col + driftX);
-          const targetRow = Math.round(row + driftY);
-
-          if (fade > 0.06 && targetCol >= 0 && targetCol < COLS && targetRow >= 0 && targetRow < ROWS) {
-            const tidx = targetRow * COLS + targetCol;
-            if (fade * brightBuf[idx] >= newBright[tidx]) {
-              const windChar = localT > 0.45 ? (randB > 0.5 ? "-" : ".") : ch;
-              newChar[tidx] = windChar;
-              newR[tidx] = rBuf[idx] * fade;
-              newG[tidx] = gBuf[idx] * fade;
-              newB[tidx] = bBuf[idx] * fade;
-              newBright[tidx] = brightBuf[idx] * fade;
-            }
-          }
-        }
+        particles.push({
+          col,
+          row,
+          ch,
+          r: rBuf[idx],
+          g: gBuf[idx],
+          b: bBuf[idx],
+          lum: brightBuf[idx],
+          delay: detachDelay,
+          speed: 0.78 + rA * 0.78 + (isEdge ? 0.22 : 0),
+          lift: -0.35 - rB * 0.65 + (normY - 0.5) * 0.35,
+          swirl: (rB - 0.5) * 6.28,
+          randA: rA,
+          randB: rB,
+        });
       }
     }
+    return particles;
+  }
 
-    for (let i = 0; i < size; i++) {
-      charBuf[i] = newChar[i];
-      rBuf[i] = newR[i];
-      gBuf[i] = newG[i];
-      bBuf[i] = newB[i];
-      brightBuf[i] = newBright[i];
+  // Render the flower crumbling into glowing dust and blowing away in swirling wind ribbons
+  function renderDustBlowAway(windProgress, time, particles) {
+    clearBuffers();
+
+    const plotCell = (col, row, ch, r, g, b, bright, forceFront = false) => {
+      if (col < 0 || col >= COLS || row < 0 || row >= ROWS || bright <= 0.03) return;
+      const idx = row * COLS + col;
+      if (forceFront ? bright >= brightBuf[idx] * 0.55 : bright >= brightBuf[idx]) {
+        charBuf[idx] = ch;
+        rBuf[idx] = r;
+        gBuf[idx] = g;
+        bBuf[idx] = b;
+        brightBuf[idx] = bright;
+      }
+    };
+
+    // Pass 1: Still-intact flower cells (with pre-fracture edge shimmer)
+    for (let i = 0; i < particles.length; i++) {
+      const p = particles[i];
+      const elapsed = windProgress - p.delay;
+      if (elapsed > 0) continue;
+
+      const preT = clamp(1 + elapsed / 0.08, 0, 1);
+      const flash = preT > 0 ? preT * preT * 0.32 * (0.4 + 0.6 * p.randA) : 0;
+      const r = lerp(p.r, 255, flash);
+      const g = lerp(p.g, 242, flash);
+      const b = lerp(p.b, 250, flash);
+      plotCell(p.col, p.row, p.ch, r, g, b, p.lum + flash, false);
+    }
+
+    // Pass 2: Crumbling & wind-blown dust particles (drawn on top so ribbons stream across intact petals)
+    for (let i = 0; i < particles.length; i++) {
+      const p = particles[i];
+      const elapsed = windProgress - p.delay;
+      if (elapsed <= 0) continue;
+
+      // Generous flight lifetime so dust sweeps all the way off the right side of the canvas
+      const life = clamp(elapsed / (0.56 + p.randB * 0.22), 0, 1);
+      if (life >= 1) continue;
+
+      // Stage 1: Fracture & crumble into glowing dust (0 .. 0.16), Stage 2: strong sweeping wind gust
+      const crumblePhase = smoothstep(0, 0.16, life);
+      const flight = Math.max(0, (life - 0.06) / 0.94);
+      const gustCurve = Math.pow(flight, 1.45) * p.speed;
+
+      // Long sweeping rightward trajectory + coherent swirling wind ribbons
+      const dx = gustCurve * 245;
+      const baseX = p.col + dx;
+      const ribbonWave =
+        Math.sin(p.row * 0.095 + time * 3.2 - baseX * 0.022) * 8.5 +
+        Math.cos(p.col * 0.06 - time * 2.4 + p.swirl) * 3.8;
+
+      const tremorX = (p.randA - 0.5) * 1.8 * crumblePhase * (1 - flight);
+      const tremorY = (p.randB - 0.5) * 1.5 * crumblePhase * (1 - flight);
+
+      const x = baseX + tremorX;
+      const y =
+        p.row +
+        tremorY +
+        Math.pow(flight, 1.25) * p.lift * 34 +
+        ribbonWave * smoothstep(0.04, 0.42, flight);
+
+      // Stay luminous through the crumble & main wind sweep, then fade softly at the tail
+      const tailFade = 1 - smoothstep(0.58, 1.0, life);
+      const sparkle =
+        smoothstep(0, 0.2, life) *
+        (1 - smoothstep(0.25, 0.8, life)) *
+        0.35 *
+        (0.4 + 0.6 * Math.sin(time * 18 + p.swirl * 3));
+      const bright = clamp((p.lum * 1.05 + sparkle) * tailFade, 0, 1);
+      if (bright <= 0.04) continue;
+
+      // Subtle luminous blush/gold-ash shift as dust catches light in the wind
+      const dustTint = smoothstep(0.1, 0.65, life) * 0.45;
+      const cr = lerp(p.r, 255, dustTint) * tailFade;
+      const cg = lerp(p.g, 226, dustTint) * tailFade;
+      const cb = lerp(p.b, 240, dustTint) * tailFade;
+
+      // Character progressively erodes: solid petal -> sparkling crumble -> fine airborne dust
+      let dustCh = p.ch;
+      if (life > 0.46) {
+        const fi = Math.min(
+          DUST_FINE.length - 1,
+          Math.floor(((life - 0.46) / 0.54) * DUST_FINE.length + p.randA * 1.6) % DUST_FINE.length
+        );
+        dustCh = DUST_FINE[fi];
+      } else if (life > 0.12) {
+        const ci = Math.min(
+          DUST_CRUMBLE.length - 1,
+          Math.floor(((life - 0.12) / 0.34) * DUST_CRUMBLE.length)
+        );
+        dustCh = DUST_CRUMBLE[ci];
+      }
+
+      const tx = Math.round(x);
+      const ty = Math.round(y);
+      plotCell(tx, ty, dustCh, cr, cg, cb, bright, true);
+
+      // Sweeping velocity-aligned wind streaks / dust trails behind fast grains
+      if (flight > 0.1 && tailFade > 0.18) {
+        const step = Math.min(7, 2 + Math.floor(gustCurve * 4.5));
+        const t1 = 0.58;
+        plotCell(
+          tx - step,
+          Math.round(y - p.lift * 0.9),
+          p.randB > 0.45 ? "-" : ".",
+          cr * t1,
+          cg * t1,
+          cb * t1,
+          bright * t1,
+          true
+        );
+        if (flight > 0.22 && p.randA > 0.25) {
+          const t2 = 0.32;
+          plotCell(
+            tx - step * 2,
+            Math.round(y - p.lift * 1.8),
+            p.randA > 0.6 ? "~" : ".",
+            cr * t2,
+            cg * t2,
+            cb * t2,
+            bright * t2,
+            true
+          );
+        }
+        if (flight > 0.38 && p.randA > 0.55) {
+          const t3 = 0.16;
+          plotCell(
+            tx - step * 3,
+            Math.round(y - p.lift * 2.5),
+            ".",
+            cr * t3,
+            cg * t3,
+            cb * t3,
+            bright * t3,
+            true
+          );
+        }
+      }
     }
   }
 
@@ -619,34 +782,39 @@
     const palette = PALETTE;
     clearBuffers();
 
+    // Reset snapshot on new loop before wind phase
+    if (t < T_WIND_START && dustParticles !== null) {
+      dustParticles = null;
+    }
+
     // 1. Intro Title (0 .. T_TITLE_END)
     if (t < T_TITLE_END) {
       const fadeOut = 1 - smoothstep(T_TITLE_END - 0.5, T_TITLE_END, t);
       renderTitle(fadeOut, t, palette, 1);
     }
 
-    // 2. Blooming 3D Tulip (T_BLOOM_START .. T_WIND_END)
-    if (t >= T_BLOOM_START && t < T_WIND_END + 0.3) {
+    // 2. Blooming 3D Tulip (T_BLOOM_START .. T_WIND_START)
+    if (t >= T_BLOOM_START && t < T_WIND_START) {
       const entryScale = 0.25 + 0.75 * smoothstep(T_BLOOM_START, T_BLOOM_START + 0.75, t);
       const bloom = smoothstep(T_BLOOM_START + 0.3, T_WIND_START - 0.5, t);
-
-      // Elevated top-angled view looking into the blooming tulip cup
-      const camRotY = Math.sin((t - T_BLOOM_START) * 0.65) * 0.42 + (t - T_BLOOM_START) * 0.16;
-      const camRotX = 0.84 + Math.sin(t * 0.4) * 0.06;
+      const { camRotY, camRotX } = getCameraPose(t);
 
       renderTulip(bloom, t, palette, 0, -0.05, 0, 0, 1.08 * entryScale, camRotY, camRotX);
+    }
 
-      // 3. Wind Sweep Dissolve (T_WIND_START .. T_WIND_END)
-      if (t >= T_WIND_START) {
-        const windProgress = clamp((t - T_WIND_START) / (T_WIND_END - T_WIND_START), 0, 1);
-        applyWindSweep(windProgress);
+    // 3. Crumble into Dust & Blow Away (T_WIND_START .. T_WIND_END)
+    if (t >= T_WIND_START && t < T_WIND_END + 0.2) {
+      if (!dustParticles) {
+        dustParticles = captureDustParticles(palette);
       }
+      const windProgress = clamp((t - T_WIND_START) / (T_WIND_END - T_WIND_START), 0, 1);
+      renderDustBlowAway(windProgress, t, dustParticles);
     }
 
     // 4. Outro Title Reveal (T_TITLE_IN_START .. LOOP_DURATION)
     if (t >= T_TITLE_IN_START) {
-      const reveal = smoothstep(T_TITLE_IN_START, T_TITLE_IN_START + 1.15, t);
-      const alpha = smoothstep(T_TITLE_IN_START, T_TITLE_IN_START + 0.5, t);
+      const reveal = smoothstep(T_TITLE_IN_START, T_TITLE_IN_START + 1.25, t);
+      const alpha = smoothstep(T_TITLE_IN_START, T_TITLE_IN_START + 0.55, t);
       renderTitle(alpha, t, palette, reveal);
     }
 
