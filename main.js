@@ -255,7 +255,8 @@
     centerCol,
     centerRow,
     emissive = 0,
-    subsurface = false
+    subsurface = false,
+    ao = 1
   ) {
     const rx = x * camCosY + z * camSinY;
     const rz = -x * camSinY + z * camCosY;
@@ -286,7 +287,7 @@
     const nny = pny * invLen;
     const nnz = pnz * invLen;
 
-    // Two-sided lighting + soft rim glow + subtle subsurface wrap
+    // Two-sided lighting + soft rim glow + subtle subsurface wrap + ambient occlusion
     const dotL = nnx * -0.32 + nny * 0.62 + nnz * 0.72;
     const diff = dotL < 0 ? -dotL : dotL;
     const absZ = nnz < 0 ? -nnz : nnz;
@@ -294,7 +295,7 @@
     const dotH = nnx * 0.1 + nny * 0.55 + nnz * 0.82;
     const spec = dotH > 0 ? Math.pow(dotH, 7) * 0.4 : 0;
 
-    let lum = 0.16 + diff * 0.72 + rim + spec + emissive;
+    let lum = (0.16 + diff * 0.72 + rim + spec) * ao + emissive;
     if (lum < 0) lum = 0;
     else if (lum > 1) lum = 1;
     out.lum = lum;
@@ -604,16 +605,26 @@
     rasterizeGrid(coreVerts, CORE_STEPS_Y, CORE_STEPS_A, PETAL_RAMP);
 
     // 5. Three concentric whorls of watertight tulip petals (9 overlapping petals total)
+    const breathWave = Math.sin(time * 1.45) * 0.028 * bloom;
     for (let wi = 0; wi < TULIP_WHORLS.length; wi++) {
       const whorl = TULIP_WHORLS[wi];
       const localBloom = smoothstep(whorl.bloomStart, whorl.bloomEnd, bloom);
-      const openFactor = lerp(whorl.openMin, whorl.openMax, localBloom);
+      const baseOpen = lerp(whorl.openMin, whorl.openMax, localBloom);
       const heightScale = whorl.height * lerp(1.0, 0.86, localBloom * 0.55);
       const cupBase = 0.24 + (1 - localBloom) * 0.08;
       const bellyAmp = whorl.bellyScale + localBloom * 0.16;
+      // Subtle whorl-level ambient occlusion separates inner, middle, and outer petal layers
+      const whorlAO = 0.86 + wi * 0.07;
 
       for (let p = 0; p < whorl.count; p++) {
-        const angle = whorl.angleOffset + (p / whorl.count) * Math.PI * 2;
+        const petalSeed = wi * 3.7 + p * 2.13;
+        const asymAngle = Math.sin(petalSeed * 1.9) * 0.055;
+        const asymHeight = 1 + Math.cos(petalSeed * 2.3) * 0.035;
+        const asymCurl = 1 + Math.sin(petalSeed * 1.4) * 0.22;
+        const petalBreath = breathWave * (0.7 + 0.5 * Math.sin(time * 1.1 + petalSeed));
+        const openFactor = baseOpen + petalBreath + Math.sin(petalSeed * 3.1) * 0.03 * localBloom;
+
+        const angle = whorl.angleOffset + (p / whorl.count) * Math.PI * 2 + asymAngle;
         const cosP = Math.cos(angle);
         const sinP = Math.sin(angle);
 
@@ -625,12 +636,14 @@
           const budTuck = (1 - localBloom) * Math.pow(u, 2.1) * 0.24;
 
           const rCenter = whorl.baseR + belly * bellyAmp + flare * 0.56 - budTuck;
-          const yCenter = -0.54 + u * heightScale;
+          const yCenter = -0.54 + u * heightScale * asymHeight;
           const widthProfile = Math.sin(Math.pow(u, 0.62) * Math.PI) * whorl.width;
           const cupAmp = cupBase * sinU;
-          const curlAmp = 0.05 * localBloom * u;
+          const curlAmp = 0.055 * localBloom * u * asymCurl;
           const nBase = 0.74 - u * 0.22;
           const nyBase = 0.28 + u * 0.42 * localBloom;
+          // Deep cup crevices are darker; upper petal crests catch full light
+          const verticalAO = lerp(0.56, 1.04, smoothstep(0.0, 0.72, u));
 
           let br, bg, bb;
           if (u < 0.42) {
@@ -652,17 +665,20 @@
 
             const cupDepth = (1 - v * v) * cupAmp;
             const edgeCurl = Math.pow(absV, 2.4) * curlAmp;
-            const vein = Math.cos(v * Math.PI * 6) * 0.008;
+            const veinPhase = v * Math.PI * 6;
+            const vein = Math.cos(veinPhase) * 0.009;
+            // Subtle normal perturbation along veins for crisp vertical-ribbed ASCII shading
+            const veinTilt = Math.sin(veinPhase) * 0.085 * sinU;
 
             const radial = rCenter + cupDepth - edgeCurl + vein;
             const lateral = v * widthProfile;
 
             const lx = radial * cosP - lateral * sinP;
             const lz = radial * sinP + lateral * cosP;
-            const ly = yCenter - absV * absV * 0.09 * u;
+            const ly = yCenter - absV * absV * 0.095 * u;
 
-            const nx = cosP * nBase - sinP * (v * 0.58);
-            const nz = sinP * nBase + cosP * (v * 0.58);
+            const nx = cosP * nBase - sinP * (v * 0.58 + veinTilt);
+            const nz = sinP * nBase + cosP * (v * 0.58 + veinTilt);
             const ny = nyBase - (1 - absV) * 0.1;
 
             const wx = lx * cosT - ly * sinT + offsetWorldX;
@@ -689,9 +705,13 @@
               cb = lerp(cb, palette.rim[2], rimT);
             }
 
+            // Combine whorl & crevice AO while letting outer petal rims stay luminous
+            const edgeLift = absV > 0.72 ? (absV - 0.72) * 0.35 : 0;
+            const petalAO = clamp(whorlAO * verticalAO + edgeLift, 0.45, 1.08);
+
             projectVertexInto(
               petalVerts[rowOff + j],
-              wx, wy, wz, nx, ny, nz, cr, cg, cb, scale, centerCol, centerRow, 0, true
+              wx, wy, wz, nx, ny, nz, cr, cg, cb, scale, centerCol, centerRow, 0, true, petalAO
             );
           }
         }
