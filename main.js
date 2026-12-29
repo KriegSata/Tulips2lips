@@ -2,9 +2,13 @@
   const canvas = document.getElementById("ascii-canvas");
   const ctx = canvas.getContext("2d", { alpha: false });
 
-  // Offscreen glow canvas for soft CRT/phosphor bloom
-  const glowCanvas = document.createElement("canvas");
-  const glowCtx = glowCanvas.getContext("2d");
+  // Offscreen glow canvases for fast bilinear phosphor bloom (no slow ctx.filter blur)
+  const glowCanvasA = document.createElement("canvas");
+  const glowCtxA = glowCanvasA.getContext("2d");
+  const glowCanvasB = document.createElement("canvas");
+  const glowCtxB = glowCanvasB.getContext("2d");
+  const gridCanvas = document.createElement("canvas");
+  const gridCtx = gridCanvas.getContext("2d", { alpha: false });
 
   // Grid dimensions (high-resolution 220x90 ASCII grid)
   const COLS = 220;
@@ -16,6 +20,21 @@
   const TITLE_RAMP = ".,:;~+*#%@";
   const DUST_CRUMBLE = ["*", "+", ":", ";", "~", "-", ".", ",", "'"];
   const DUST_FINE = [".", ",", "`", "'", ":", "-"];
+
+  // Collect all unique drawable ASCII characters for the pre-baked glyph atlas
+  const ALL_GLYPHS = Array.from(
+    new Set([
+      ...PETAL_RAMP.split(""),
+      ...LEAF_RAMP.split(""),
+      ...TITLE_RAMP.split(""),
+      ...DUST_CRUMBLE,
+      ...DUST_FINE,
+    ])
+  ).filter((c) => c !== " ");
+  const GLYPH_INDEX = Object.create(null);
+  ALL_GLYPHS.forEach((c, i) => {
+    GLYPH_INDEX[c] = i;
+  });
 
   // Color palette
   const PALETTE = {
@@ -63,13 +82,68 @@
     cellRandB[i] = s2 - Math.floor(s2);
   }
 
-  // Layout metrics
+  // Layout metrics & pre-baked glyph atlas buffers
   let dpr = 1;
   let cellW = 10;
   let cellH = 18;
+  let cellWpx = 6;
+  let cellHpx = 10;
   let offsetX = 0;
   let offsetY = 0;
   let fontSize = 15;
+  let gridWpx = 1;
+  let gridHpx = 1;
+  let gridImageData = null;
+  let gridPixels = null; // Uint32Array view (0xAABBGGRR on little-endian)
+  let glyphSprites = []; // Per-glyph compact sparse arrays of { dx, dy, a } (0..255)
+  let glyphSpritesFlat = []; // Packed Uint16/Uint8 typed arrays for cache-friendly blitting
+
+  function buildGlyphAtlas(gw, gh, fSize) {
+    const tmp = document.createElement("canvas");
+    tmp.width = gw;
+    tmp.height = gh;
+    const tctx = tmp.getContext("2d", { willReadFrequently: true });
+    tctx.font = `600 ${fSize}px ui-monospace, "Cascadia Mono", "Fira Code", Consolas, monospace`;
+    tctx.textAlign = "center";
+    tctx.textBaseline = "middle";
+
+    const cx = gw * 0.5;
+    const cy = gh * 0.52;
+
+    glyphSprites = new Array(ALL_GLYPHS.length);
+    glyphSpritesFlat = new Array(ALL_GLYPHS.length);
+
+    for (let gi = 0; gi < ALL_GLYPHS.length; gi++) {
+      const ch = ALL_GLYPHS[gi];
+      tctx.clearRect(0, 0, gw, gh);
+      tctx.fillStyle = "#fff";
+      tctx.fillText(ch, cx, cy);
+      const data = tctx.getImageData(0, 0, gw, gh).data;
+
+      const xs = [];
+      const ys = [];
+      const as = [];
+      for (let y = 0; y < gh; y++) {
+        const rowOff = y * gw * 4;
+        for (let x = 0; x < gw; x++) {
+          const a = data[rowOff + x * 4 + 3];
+          if (a > 12) {
+            xs.push(x);
+            ys.push(y);
+            as.push(a);
+          }
+        }
+      }
+      const n = xs.length;
+      glyphSprites[gi] = n;
+      glyphSpritesFlat[gi] = {
+        dx: Uint8Array.from(xs),
+        dy: Uint8Array.from(ys),
+        a: Float32Array.from(as, (v) => v / 255),
+        len: n,
+      };
+    }
+  }
 
   function resize() {
     dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -93,11 +167,30 @@
     cellW = cellH * 0.56;
     fontSize = Math.max(5, cellH * 0.94);
 
-    offsetX = (w - COLS * cellW) * 0.5;
-    offsetY = (h - ROWS * cellH) * 0.5;
+    // Integer physical pixel cell size for sharp, zero-subpixel-blur glyph blitting
+    cellWpx = Math.max(3, Math.round(cellW * dpr));
+    cellHpx = Math.max(5, Math.round(cellH * dpr));
+    gridWpx = COLS * cellWpx;
+    gridHpx = ROWS * cellHpx;
 
-    glowCanvas.width = Math.max(1, Math.floor(w * 0.35));
-    glowCanvas.height = Math.max(1, Math.floor(h * 0.35));
+    // Clamp grid canvas to fit inside physical canvas while staying centered
+    gridCanvas.width = gridWpx;
+    gridCanvas.height = gridHpx;
+    gridImageData = gridCtx.createImageData(gridWpx, gridHpx);
+    gridPixels = new Uint32Array(gridImageData.data.buffer);
+
+    const drawW = gridWpx / dpr;
+    const drawH = gridHpx / dpr;
+    offsetX = Math.floor((w - drawW) * 0.5);
+    offsetY = Math.floor((h - drawH) * 0.5);
+
+    buildGlyphAtlas(cellWpx, cellHpx, fontSize * dpr);
+
+    // Multi-step downscale bloom buffers (fast GPU bilinear filtering, no CPU Gaussian blur)
+    glowCanvasA.width = Math.max(1, Math.floor(gridWpx * 0.25));
+    glowCanvasA.height = Math.max(1, Math.floor(gridHpx * 0.25));
+    glowCanvasB.width = Math.max(1, Math.floor(gridWpx * 0.125));
+    glowCanvasB.height = Math.max(1, Math.floor(gridHpx * 0.125));
   }
 
   window.addEventListener("resize", resize);
@@ -131,91 +224,123 @@
     brightBuf.fill(0);
   }
 
-  // Project a 3D vertex with normal & color into screen space
-  function projectVertex(
+  // Precomputed per-frame camera trig to avoid repeating sin/cos thousands of times
+  let camCosY = 1;
+  let camSinY = 0;
+  let camCosX = 1;
+  let camSinX = 0;
+
+  function setCameraTrig(camRotY, camRotX) {
+    camCosY = Math.cos(camRotY);
+    camSinY = Math.sin(camRotY);
+    camCosX = Math.cos(camRotX);
+    camSinX = Math.sin(camRotX);
+  }
+
+  // Project a 3D vertex directly into a reusable vertex object (zero per-vertex allocation)
+  function projectVertexInto(
+    out,
     x,
     y,
     z,
     nx,
     ny,
     nz,
-    rgb,
-    camRotY,
-    camRotX,
+    r0,
+    g0,
+    b0,
     scale,
     centerCol,
     centerRow,
     emissive = 0
   ) {
-    const cy = Math.cos(camRotY);
-    const sy = Math.sin(camRotY);
-    const rx = x * cy + z * sy;
-    const rz = -x * sy + z * cy;
-    const ry = y;
+    const rx = x * camCosY + z * camSinY;
+    const rz = -x * camSinY + z * camCosY;
 
-    const rnx = nx * cy + nz * sy;
-    const rnz = -nx * sy + nz * cy;
-    const rny = ny;
+    const rnx = nx * camCosY + nz * camSinY;
+    const rnz = -nx * camSinY + nz * camCosY;
 
-    const cx = Math.cos(camRotX);
-    const sx = Math.sin(camRotX);
-    const py = ry * cx - rz * sx;
-    const pz = ry * sx + rz * cx;
+    const py = y * camCosX - rz * camSinX;
+    const pz = y * camSinX + rz * camCosX;
 
-    const pny = rny * cx - rnz * sx;
-    const pnz = rny * sx + rnz * cx;
+    const pny = ny * camCosX - rnz * camSinX;
+    const pnz = ny * camSinX + rnz * camCosX;
 
-    const camDist = 6.0;
-    const invZ = 1 / (camDist - pz);
-    if (invZ <= 0) return null;
+    const denom = 6.0 - pz;
+    if (denom <= 0.001) {
+      out.valid = false;
+      return;
+    }
+    const invZ = 1 / denom;
 
-    const screenX = centerCol + rx * scale * invZ * 1.85;
-    const screenY = centerRow - py * scale * invZ;
+    out.valid = true;
+    out.sx = centerCol + rx * scale * invZ * 1.85;
+    out.sy = centerRow - py * scale * invZ;
+    out.pz = pz;
 
-    const nLen = Math.hypot(rnx, pny, pnz) || 1;
-    const nnx = rnx / nLen;
-    const nny = pny / nLen;
-    const nnz = pnz / nLen;
+    const invLen = 1 / (Math.sqrt(rnx * rnx + pny * pny + pnz * pnz) || 1);
+    const nnx = rnx * invLen;
+    const nny = pny * invLen;
+    const nnz = pnz * invLen;
 
     // Two-sided lighting + soft rim glow
-    const lx = -0.32;
-    const ly = 0.62;
-    const lz = 0.72;
-    const diff = Math.abs(nnx * lx + nny * ly + nnz * lz);
-    const rim = Math.pow(1 - Math.abs(nnz), 2.1) * 0.52;
-    const spec = Math.pow(Math.max(0, nnx * 0.1 + nny * 0.55 + nnz * 0.82), 7) * 0.38;
+    const dotL = nnx * -0.32 + nny * 0.62 + nnz * 0.72;
+    const diff = dotL < 0 ? -dotL : dotL;
+    const absZ = nnz < 0 ? -nnz : nnz;
+    const rim = Math.pow(1 - absZ, 2.1) * 0.52;
+    const dotH = nnx * 0.1 + nny * 0.55 + nnz * 0.82;
+    const spec = dotH > 0 ? Math.pow(dotH, 7) * 0.38 : 0;
 
-    const lum = clamp(0.18 + diff * 0.7 + rim + spec + emissive, 0, 1);
-    const hiMix = clamp((lum - 0.66) * 1.65, 0, 0.8);
+    let lum = 0.18 + diff * 0.7 + rim + spec + emissive;
+    if (lum < 0) lum = 0;
+    else if (lum > 1) lum = 1;
+    out.lum = lum;
 
-    return {
-      sx: screenX,
-      sy: screenY,
-      pz,
-      lum,
-      r: lerp(rgb[0] * (0.45 + 0.65 * lum), 255, hiMix),
-      g: lerp(rgb[1] * (0.45 + 0.65 * lum), 248, hiMix),
-      b: lerp(rgb[2] * (0.45 + 0.65 * lum), 252, hiMix),
-    };
+    let hiMix = (lum - 0.66) * 1.65;
+    if (hiMix < 0) hiMix = 0;
+    else if (hiMix > 0.8) hiMix = 0.8;
+    const shade = 0.45 + 0.65 * lum;
+    const invHi = 1 - hiMix;
+
+    out.r = r0 * shade * invHi + 255 * hiMix;
+    out.g = g0 * shade * invHi + 248 * hiMix;
+    out.b = b0 * shade * invHi + 252 * hiMix;
+  }
+
+  function makeVertexPool(count) {
+    const pool = new Array(count);
+    for (let i = 0; i < count; i++) {
+      pool[i] = { valid: false, sx: 0, sy: 0, pz: 0, lum: 0, r: 0, g: 0, b: 0 };
+    }
+    return pool;
   }
 
   // Watertight solid triangle rasterizer into the ASCII Z-buffer (zero pinholes)
   function rasterizeTriangle(v0, v1, v2, ramp) {
-    if (!v0 || !v1 || !v2) return;
+    if (!v0.valid || !v1.valid || !v2.valid) return;
 
     const area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v2.sx - v0.sx) * (v1.sy - v0.sy);
-    if (Math.abs(area) < 1e-4) return;
+    if (area < 1e-4 && area > -1e-4) return;
     const invArea = 1 / area;
 
-    const minX = Math.max(0, Math.floor(Math.min(v0.sx, v1.sx, v2.sx)));
-    const maxX = Math.min(COLS - 1, Math.ceil(Math.max(v0.sx, v1.sx, v2.sx)));
-    const minY = Math.max(0, Math.floor(Math.min(v0.sy, v1.sy, v2.sy)));
-    const maxY = Math.min(ROWS - 1, Math.ceil(Math.max(v0.sy, v1.sy, v2.sy)));
+    let minX = Math.floor(Math.min(v0.sx, v1.sx, v2.sx));
+    let maxX = Math.ceil(Math.max(v0.sx, v1.sx, v2.sx));
+    let minY = Math.floor(Math.min(v0.sy, v1.sy, v2.sy));
+    let maxY = Math.ceil(Math.max(v0.sy, v1.sy, v2.sy));
+    if (minX < 0) minX = 0;
+    if (maxX >= COLS) maxX = COLS - 1;
+    if (minY < 0) minY = 0;
+    if (maxY >= ROWS) maxY = ROWS - 1;
 
     const rampMax = ramp.length - 1;
+    const d12x = v1.sx - v2.sx;
+    const d21y = v2.sy - v1.sy;
+    const d20x = v2.sx - v0.sx;
+    const d02y = v0.sy - v2.sy;
 
     for (let row = minY; row <= maxY; row++) {
       const py = row + 0.5;
+      const rowOff = row * COLS;
       for (let col = minX; col <= maxX; col++) {
         const px = col + 0.5;
 
@@ -227,12 +352,15 @@
         if (w2 < -1e-4) continue;
 
         const pz = w0 * v0.pz + w1 * v1.pz + w2 * v2.pz;
-        const idx = row * COLS + col;
+        const idx = rowOff + col;
         if (pz <= zBuf[idx]) continue;
 
-        const lum = clamp(w0 * v0.lum + w1 * v1.lum + w2 * v2.lum, 0, 1);
+        let lum = w0 * v0.lum + w1 * v1.lum + w2 * v2.lum;
+        if (lum < 0) lum = 0;
+        else if (lum > 1) lum = 1;
+        const ci = Math.floor(lum * rampMax);
         zBuf[idx] = pz;
-        charBuf[idx] = ramp[Math.min(rampMax, Math.floor(lum * rampMax))];
+        charBuf[idx] = ramp[ci > rampMax ? rampMax : ci];
         brightBuf[idx] = lum;
         rBuf[idx] = w0 * v0.r + w1 * v1.r + w2 * v2.r;
         gBuf[idx] = w0 * v0.g + w1 * v1.g + w2 * v2.g;
@@ -257,6 +385,66 @@
     }
   }
 
+  // Reusable mesh vertex pools (allocated once, zero GC churn during animation)
+  const STEM_STEPS = 20;
+  const STEM_RAD_STEPS = 12;
+  const stemVerts = makeVertexPool((STEM_STEPS + 1) * (STEM_RAD_STEPS + 1));
+
+  const CALYX_U = 12;
+  const CALYX_V = 10;
+  const calyxVerts = makeVertexPool((CALYX_U + 1) * (CALYX_V + 1));
+
+  const LEAF_U = 18;
+  const LEAF_W = 10;
+  const leafVerts = makeVertexPool((LEAF_U + 1) * (LEAF_W + 1));
+
+  const CORE_STEPS_Y = 14;
+  const CORE_STEPS_A = 16;
+  const coreVerts = makeVertexPool((CORE_STEPS_Y + 1) * (CORE_STEPS_A + 1));
+
+  const PETAL_U = 26;
+  const PETAL_V = 20;
+  const petalVerts = makeVertexPool((PETAL_U + 1) * (PETAL_V + 1));
+
+  const TULIP_WHORLS = [
+    {
+      count: 3,
+      angleOffset: 0.35,
+      baseR: 0.06,
+      height: 1.24,
+      width: 0.64,
+      openMin: 0.08,
+      openMax: 0.34,
+      bloomStart: 0.2,
+      bloomEnd: 1.0,
+      bellyScale: 0.32,
+    },
+    {
+      count: 3,
+      angleOffset: 0.35 + Math.PI / 3,
+      baseR: 0.11,
+      height: 1.38,
+      width: 0.78,
+      openMin: 0.12,
+      openMax: 0.62,
+      bloomStart: 0.08,
+      bloomEnd: 0.96,
+      bellyScale: 0.42,
+    },
+    {
+      count: 3,
+      angleOffset: 0.35 + (Math.PI * 2) / 9,
+      baseR: 0.16,
+      height: 1.44,
+      width: 0.88,
+      openMin: 0.15,
+      openMax: 0.92,
+      bloomStart: 0.0,
+      bloomEnd: 0.88,
+      bellyScale: 0.48,
+    },
+  ];
+
   // Render a single watertight 3D parametric tulip
   function renderTulip(
     bloom,
@@ -270,203 +458,185 @@
     camRotY,
     camRotX
   ) {
+    setCameraTrig(camRotY, camRotX);
     const scale = 264 * tulipScale;
     const centerCol = COLS * 0.5;
     const centerRow = ROWS * 0.51;
 
     const cosT = Math.cos(tiltZ);
     const sinT = Math.sin(tiltZ);
-
-    function toWorld(lx, ly, lz) {
-      const tx = lx * cosT - ly * sinT;
-      const ty = lx * sinT + ly * cosT;
-      return [tx + offsetWorldX, ty + offsetWorldY, lz + offsetWorldZ];
-    }
+    const sway = 0.05 * Math.sin(time * 0.7);
 
     // 1. Stem (watertight cylinder mesh)
-    const stemSteps = 20;
-    const stemRadSteps = 12;
-    const stemVerts = new Array((stemSteps + 1) * (stemRadSteps + 1));
-    for (let i = 0; i <= stemSteps; i++) {
-      const v = i / stemSteps;
+    for (let i = 0; i <= STEM_STEPS; i++) {
+      const v = i / STEM_STEPS;
       const sy = -1.78 + v * 1.24;
-      const bendX = Math.sin(v * Math.PI * 0.85) * 0.05 * Math.sin(time * 0.7);
+      const bendX = Math.sin(v * Math.PI * 0.85) * sway;
       const radius = lerp(0.085, 0.062, v);
-      const col = lerpColor(palette.leaf, palette.stem, v);
+      const cr = lerp(palette.leaf[0], palette.stem[0], v);
+      const cg = lerp(palette.leaf[1], palette.stem[1], v);
+      const cb = lerp(palette.leaf[2], palette.stem[2], v);
 
-      for (let j = 0; j <= stemRadSteps; j++) {
-        const a = (j / stemRadSteps) * Math.PI * 2;
+      const rowOff = i * (STEM_RAD_STEPS + 1);
+      for (let j = 0; j <= STEM_RAD_STEPS; j++) {
+        const a = (j / STEM_RAD_STEPS) * Math.PI * 2;
         const nx = Math.cos(a);
         const nz = Math.sin(a);
-        const [wx, wy, wz] = toWorld(bendX + nx * radius, sy, nz * radius);
-        stemVerts[i * (stemRadSteps + 1) + j] = projectVertex(
-          wx, wy, wz, nx, 0.1, nz, col, camRotY, camRotX, scale, centerCol, centerRow
+        const lx = bendX + nx * radius;
+        const wx = lx * cosT - sy * sinT + offsetWorldX;
+        const wy = lx * sinT + sy * cosT + offsetWorldY;
+        const wz = nz * radius + offsetWorldZ;
+        projectVertexInto(
+          stemVerts[rowOff + j],
+          wx, wy, wz, nx, 0.1, nz, cr, cg, cb, scale, centerCol, centerRow
         );
       }
     }
-    rasterizeGrid(stemVerts, stemSteps, stemRadSteps, LEAF_RAMP);
+    rasterizeGrid(stemVerts, STEM_STEPS, STEM_RAD_STEPS, LEAF_RAMP);
 
     // 2. Golden-green calyx/sepals cradling the base of the tulip
-    const calyxU = 12;
-    const calyxV = 10;
-    const calyxVerts = new Array((calyxU + 1) * (calyxV + 1));
     for (let s = 0; s < 3; s++) {
       const a = (s / 3) * Math.PI * 2 + 0.5;
       const cosA = Math.cos(a);
       const sinA = Math.sin(a);
-      for (let i = 0; i <= calyxU; i++) {
-        const u = i / calyxU;
+      for (let i = 0; i <= CALYX_U; i++) {
+        const u = i / CALYX_U;
         const r = 0.07 + Math.sin(u * Math.PI * 0.75) * (0.28 + bloom * 0.14);
         const y = -0.62 + u * 0.34;
         const halfW = Math.sin(Math.pow(u, 0.65) * Math.PI) * 0.24;
-        const col = lerpColor(palette.stem, palette.calyx, u * 0.8 + 0.2);
-        for (let j = 0; j <= calyxV; j++) {
-          const v = (j / calyxV) * 2 - 1;
+        const ct = u * 0.8 + 0.2;
+        const cr = lerp(palette.stem[0], palette.calyx[0], ct);
+        const cg = lerp(palette.stem[1], palette.calyx[1], ct);
+        const cb = lerp(palette.stem[2], palette.calyx[2], ct);
+        const rowOff = i * (CALYX_V + 1);
+        for (let j = 0; j <= CALYX_V; j++) {
+          const v = (j / CALYX_V) * 2 - 1;
           const lx = r * cosA - v * halfW * sinA;
           const lz = r * sinA + v * halfW * cosA;
-          const [wx, wy, wz] = toWorld(lx, y, lz);
-          calyxVerts[i * (calyxV + 1) + j] = projectVertex(
-            wx, wy, wz, cosA * 0.7, -0.35, sinA * 0.7, col, camRotY, camRotX, scale, centerCol, centerRow, 0.12
+          const wx = lx * cosT - y * sinT + offsetWorldX;
+          const wy = lx * sinT + y * cosT + offsetWorldY;
+          const wz = lz + offsetWorldZ;
+          projectVertexInto(
+            calyxVerts[rowOff + j],
+            wx, wy, wz, cosA * 0.7, -0.35, sinA * 0.7, cr, cg, cb, scale, centerCol, centerRow, 0.12
           );
         }
       }
-      rasterizeGrid(calyxVerts, calyxU, calyxV, LEAF_RAMP);
+      rasterizeGrid(calyxVerts, CALYX_U, CALYX_V, LEAF_RAMP);
     }
 
     // 3. Two sweeping tulip leaves rising cleanly from the lower stem
-    const leafU = 18;
-    const leafW = 10;
-    const leafVerts = new Array((leafU + 1) * (leafW + 1));
     for (let l = 0; l < 2; l++) {
       const leafAngle = l === 0 ? 0.15 : Math.PI - 0.15;
       const cosA = Math.cos(leafAngle);
       const sinA = Math.sin(leafAngle);
 
-      for (let i = 0; i <= leafU; i++) {
-        const u = i / leafU;
+      for (let i = 0; i <= LEAF_U; i++) {
+        const u = i / LEAF_U;
         const archR = 0.07 + Math.pow(u, 1.05) * (0.64 + bloom * 0.14);
         const archY = -1.62 + u * 1.44 - Math.pow(u, 2.2) * 0.32;
         const halfWidth = Math.sin(Math.pow(u, 0.7) * Math.PI) * 0.24;
-        const col = lerpColor(palette.leaf, palette.stem, u * 0.65 + 0.25);
+        const ct = u * 0.65 + 0.25;
+        const cr = lerp(palette.leaf[0], palette.stem[0], ct);
+        const cg = lerp(palette.leaf[1], palette.stem[1], ct);
+        const cb = lerp(palette.leaf[2], palette.stem[2], ct);
+        const rowOff = i * (LEAF_W + 1);
 
-        for (let j = 0; j <= leafW; j++) {
-          const w = (j / leafW) * 2 - 1;
+        for (let j = 0; j <= LEAF_W; j++) {
+          const w = (j / LEAF_W) * 2 - 1;
           const cup = (1 - w * w) * 0.06;
           const rad = archR - cup;
           const lx = rad * cosA - w * halfWidth * sinA;
           const lz = rad * sinA + w * halfWidth * cosA;
-          const [wx, wy, wz] = toWorld(lx, archY, lz);
-          leafVerts[i * (leafW + 1) + j] = projectVertex(
+          const wx = lx * cosT - archY * sinT + offsetWorldX;
+          const wy = lx * sinT + archY * cosT + offsetWorldY;
+          const wz = lz + offsetWorldZ;
+          projectVertexInto(
+            leafVerts[rowOff + j],
             wx, wy, wz,
             cosA * 0.6 - w * sinA * 0.4, 0.55, sinA * 0.6 + w * cosA * 0.4,
-            col, camRotY, camRotX, scale, centerCol, centerRow
+            cr, cg, cb, scale, centerCol, centerRow
           );
         }
       }
-      rasterizeGrid(leafVerts, leafU, leafW, LEAF_RAMP);
+      rasterizeGrid(leafVerts, LEAF_U, LEAF_W, LEAF_RAMP);
     }
 
     // 4. Solid luminous golden-amber tulip heart (pistil & stamens) in the exact center
-    const coreStepsY = 14;
-    const coreStepsA = 16;
-    const coreVerts = new Array((coreStepsY + 1) * (coreStepsA + 1));
-    for (let i = 0; i <= coreStepsY; i++) {
-      const u = i / coreStepsY;
+    for (let i = 0; i <= CORE_STEPS_Y; i++) {
+      const u = i / CORE_STEPS_Y;
       const rCore = Math.sin(Math.pow(u, 0.7) * Math.PI) * (0.18 + bloom * 0.12);
       const yCore = -0.52 + u * (0.68 + bloom * 0.14);
-      const col = lerpColor(palette.base, palette.stamen, smoothstep(0.1, 0.75, u));
-      for (let j = 0; j <= coreStepsA; j++) {
-        const a = (j / coreStepsA) * Math.PI * 2;
+      const ct = smoothstep(0.1, 0.75, u);
+      const cr = lerp(palette.base[0], palette.stamen[0], ct);
+      const cg = lerp(palette.base[1], palette.stamen[1], ct);
+      const cb = lerp(palette.base[2], palette.stamen[2], ct);
+      const rowOff = i * (CORE_STEPS_A + 1);
+      for (let j = 0; j <= CORE_STEPS_A; j++) {
+        const a = (j / CORE_STEPS_A) * Math.PI * 2;
         const nx = Math.cos(a);
         const nz = Math.sin(a);
-        const [wx, wy, wz] = toWorld(nx * rCore, yCore, nz * rCore);
-        coreVerts[i * (coreStepsA + 1) + j] = projectVertex(
-          wx, wy, wz, nx, 0.5, nz, col, camRotY, camRotX, scale, centerCol, centerRow, 0.22 * bloom
+        const lx = nx * rCore;
+        const wx = lx * cosT - yCore * sinT + offsetWorldX;
+        const wy = lx * sinT + yCore * cosT + offsetWorldY;
+        const wz = nz * rCore + offsetWorldZ;
+        projectVertexInto(
+          coreVerts[rowOff + j],
+          wx, wy, wz, nx, 0.5, nz, cr, cg, cb, scale, centerCol, centerRow, 0.22 * bloom
         );
       }
     }
-    rasterizeGrid(coreVerts, coreStepsY, coreStepsA, PETAL_RAMP);
+    rasterizeGrid(coreVerts, CORE_STEPS_Y, CORE_STEPS_A, PETAL_RAMP);
 
     // 5. Three concentric whorls of watertight tulip petals (9 overlapping petals total)
-    const whorls = [
-      {
-        count: 3,
-        angleOffset: 0.35,
-        baseR: 0.06,
-        height: 1.24,
-        width: 0.64,
-        openMin: 0.08,
-        openMax: 0.34,
-        bloomStart: 0.2,
-        bloomEnd: 1.0,
-        bellyScale: 0.32,
-      },
-      {
-        count: 3,
-        angleOffset: 0.35 + Math.PI / 3,
-        baseR: 0.11,
-        height: 1.38,
-        width: 0.78,
-        openMin: 0.12,
-        openMax: 0.62,
-        bloomStart: 0.08,
-        bloomEnd: 0.96,
-        bellyScale: 0.42,
-      },
-      {
-        count: 3,
-        angleOffset: 0.35 + (Math.PI * 2) / 9,
-        baseR: 0.16,
-        height: 1.44,
-        width: 0.88,
-        openMin: 0.15,
-        openMax: 0.92,
-        bloomStart: 0.0,
-        bloomEnd: 0.88,
-        bellyScale: 0.48,
-      },
-    ];
-
-    const uSteps = 26;
-    const vSteps = 20;
-    const petalVerts = new Array((uSteps + 1) * (vSteps + 1));
-
-    for (const whorl of whorls) {
+    for (let wi = 0; wi < TULIP_WHORLS.length; wi++) {
+      const whorl = TULIP_WHORLS[wi];
       const localBloom = smoothstep(whorl.bloomStart, whorl.bloomEnd, bloom);
       const openFactor = lerp(whorl.openMin, whorl.openMax, localBloom);
+      const heightScale = whorl.height * lerp(1.0, 0.86, localBloom * 0.55);
+      const cupBase = 0.24 + (1 - localBloom) * 0.08;
+      const bellyAmp = whorl.bellyScale + localBloom * 0.16;
 
       for (let p = 0; p < whorl.count; p++) {
         const angle = whorl.angleOffset + (p / whorl.count) * Math.PI * 2;
         const cosP = Math.cos(angle);
         const sinP = Math.sin(angle);
 
-        for (let i = 0; i <= uSteps; i++) {
-          const u = i / uSteps;
+        for (let i = 0; i <= PETAL_U; i++) {
+          const u = i / PETAL_U;
+          const sinU = Math.sin(u * Math.PI);
           const belly = Math.sin(u * Math.PI * 0.92);
           const flare = Math.pow(u, 1.55) * openFactor;
           const budTuck = (1 - localBloom) * Math.pow(u, 2.1) * 0.24;
 
-          const rCenter =
-            whorl.baseR +
-            belly * (whorl.bellyScale + localBloom * 0.16) +
-            flare * 0.56 -
-            budTuck;
-          const yCenter = -0.54 + u * whorl.height * lerp(1.0, 0.86, localBloom * 0.55);
+          const rCenter = whorl.baseR + belly * bellyAmp + flare * 0.56 - budTuck;
+          const yCenter = -0.54 + u * heightScale;
           const widthProfile = Math.sin(Math.pow(u, 0.62) * Math.PI) * whorl.width;
+          const cupAmp = cupBase * sinU;
+          const curlAmp = 0.05 * localBloom * u;
+          const nBase = 0.74 - u * 0.22;
+          const nyBase = 0.28 + u * 0.42 * localBloom;
 
-          let baseCol;
+          let br, bg, bb;
           if (u < 0.42) {
-            baseCol = lerpColor(palette.base, palette.mid, u / 0.42);
+            const ct = u / 0.42;
+            br = lerp(palette.base[0], palette.mid[0], ct);
+            bg = lerp(palette.base[1], palette.mid[1], ct);
+            bb = lerp(palette.base[2], palette.mid[2], ct);
           } else {
-            baseCol = lerpColor(palette.mid, palette.tip, (u - 0.42) / 0.58);
+            const ct = (u - 0.42) / 0.58;
+            br = lerp(palette.mid[0], palette.tip[0], ct);
+            bg = lerp(palette.mid[1], palette.tip[1], ct);
+            bb = lerp(palette.mid[2], palette.tip[2], ct);
           }
 
-          for (let j = 0; j <= vSteps; j++) {
-            const v = (j / vSteps) * 2 - 1;
-            const absV = Math.abs(v);
+          const rowOff = i * (PETAL_V + 1);
+          for (let j = 0; j <= PETAL_V; j++) {
+            const v = (j / PETAL_V) * 2 - 1;
+            const absV = v < 0 ? -v : v;
 
-            const cupDepth = (1 - v * v) * (0.24 + (1 - localBloom) * 0.08) * Math.sin(u * Math.PI);
-            const edgeCurl = Math.pow(absV, 2.4) * 0.05 * localBloom * u;
+            const cupDepth = (1 - v * v) * cupAmp;
+            const edgeCurl = Math.pow(absV, 2.4) * curlAmp;
             const vein = Math.cos(v * Math.PI * 6) * 0.008;
 
             const radial = rCenter + cupDepth - edgeCurl + vein;
@@ -476,24 +646,34 @@
             const lz = radial * sinP + lateral * cosP;
             const ly = yCenter - absV * absV * 0.09 * u;
 
-            const nx = cosP * (0.74 - u * 0.22) - sinP * (v * 0.58);
-            const nz = sinP * (0.74 - u * 0.22) + cosP * (v * 0.58);
-            const ny = 0.28 + u * 0.42 * localBloom - (1 - absV) * 0.1;
+            const nx = cosP * nBase - sinP * (v * 0.58);
+            const nz = sinP * nBase + cosP * (v * 0.58);
+            const ny = nyBase - (1 - absV) * 0.1;
 
-            const [wx, wy, wz] = toWorld(lx, ly, lz);
+            const wx = lx * cosT - ly * sinT + offsetWorldX;
+            const wy = lx * sinT + ly * cosT + offsetWorldY;
+            const wz = lz + offsetWorldZ;
 
-            let col = baseCol;
+            let cr = br;
+            let cg = bg;
+            let cb = bb;
             if (absV > 0.78 || u > 0.87) {
-              const edgeT = Math.max((absV - 0.78) / 0.22, (u - 0.87) / 0.13);
-              col = lerpColor(col, palette.rim, clamp(edgeT * 0.78, 0, 0.86));
+              const e1 = (absV - 0.78) / 0.22;
+              const e2 = (u - 0.87) / 0.13;
+              let rimT = (e1 > e2 ? e1 : e2) * 0.78;
+              if (rimT > 0.86) rimT = 0.86;
+              cr = lerp(cr, palette.rim[0], rimT);
+              cg = lerp(cg, palette.rim[1], rimT);
+              cb = lerp(cb, palette.rim[2], rimT);
             }
 
-            petalVerts[i * (vSteps + 1) + j] = projectVertex(
-              wx, wy, wz, nx, ny, nz, col, camRotY, camRotX, scale, centerCol, centerRow
+            projectVertexInto(
+              petalVerts[rowOff + j],
+              wx, wy, wz, nx, ny, nz, cr, cg, cb, scale, centerCol, centerRow
             );
           }
         }
-        rasterizeGrid(petalVerts, uSteps, vSteps, PETAL_RAMP);
+        rasterizeGrid(petalVerts, PETAL_U, PETAL_V, PETAL_RAMP);
       }
     }
   }
@@ -940,45 +1120,73 @@
       renderTitle(inProgress < 1 ? "in" : "hold", inProgress, t, palette);
     }
 
-    // Paint to main canvas
+    // Fast direct Uint32Array glyph blitting (zero fillText calls, zero string allocations)
+    gridPixels.fill(0xff000000);
+    const gw = cellWpx;
+    const gh = cellHpx;
+    const stride = gridWpx;
+
+    for (let row = 0; row < ROWS; row++) {
+      const baseRow = row * COLS;
+      const py0 = row * gh;
+      for (let col = 0; col < COLS; col++) {
+        const idx = baseRow + col;
+        const ch = charBuf[idx];
+        if (!ch) continue;
+        const gi = GLYPH_INDEX[ch];
+        if (gi === undefined) continue;
+        const sprite = glyphSpritesFlat[gi];
+        const n = sprite.len;
+        if (n === 0) continue;
+
+        const dxArr = sprite.dx;
+        const dyArr = sprite.dy;
+        const aArr = sprite.a;
+        const cr = rBuf[idx];
+        const cg = gBuf[idx];
+        const cb = bBuf[idx];
+        const px0 = col * gw;
+
+        for (let k = 0; k < n; k++) {
+          const a = aArr[k];
+          const r = (cr * a) | 0;
+          const g = (cg * a) | 0;
+          const b = (cb * a) | 0;
+          gridPixels[(py0 + dyArr[k]) * stride + px0 + dxArr[k]] =
+            0xff000000 | (b << 16) | (g << 8) | r;
+        }
+      }
+    }
+    gridCtx.putImageData(gridImageData, 0, 0);
+
+    // Paint crisp frame + fast bilinear phosphor bloom (no slow ctx.filter Gaussian blur)
     const w = canvas.width / dpr;
     const h = canvas.height / dpr;
+    const drawW = gridWpx / dpr;
+    const drawH = gridHpx / dpr;
 
     ctx.save();
     ctx.scale(dpr, dpr);
     ctx.fillStyle = "#000";
     ctx.fillRect(0, 0, w, h);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(gridCanvas, offsetX, offsetY, drawW, drawH);
 
-    ctx.font = `600 ${fontSize}px ui-monospace, "Cascadia Mono", "Fira Code", Consolas, monospace`;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
+    // Two-stage hardware bilinear downscale produces a smooth soft glow at minimal cost
+    glowCtxA.imageSmoothingEnabled = true;
+    glowCtxA.clearRect(0, 0, glowCanvasA.width, glowCanvasA.height);
+    glowCtxA.drawImage(gridCanvas, 0, 0, glowCanvasA.width, glowCanvasA.height);
 
-    let lastColor = "";
-    for (let row = 0; row < ROWS; row++) {
-      const py = offsetY + (row + 0.5) * cellH;
-      for (let col = 0; col < COLS; col++) {
-        const idx = row * COLS + col;
-        const ch = charBuf[idx];
-        if (!ch) continue;
-        const px = offsetX + (col + 0.5) * cellW;
-        const color = `rgb(${rBuf[idx]},${gBuf[idx]},${bBuf[idx]})`;
-        if (color !== lastColor) {
-          ctx.fillStyle = color;
-          lastColor = color;
-        }
-        ctx.fillText(ch, px, py);
-      }
-    }
+    glowCtxB.imageSmoothingEnabled = true;
+    glowCtxB.clearRect(0, 0, glowCanvasB.width, glowCanvasB.height);
+    glowCtxB.drawImage(glowCanvasA, 0, 0, glowCanvasB.width, glowCanvasB.height);
 
-    // Soft phosphor bloom pass
-    glowCtx.clearRect(0, 0, glowCanvas.width, glowCanvas.height);
-    glowCtx.filter = "blur(6px)";
-    glowCtx.drawImage(canvas, 0, 0, glowCanvas.width, glowCanvas.height);
-    glowCtx.filter = "none";
-
+    ctx.imageSmoothingEnabled = true;
     ctx.globalCompositeOperation = "lighter";
-    ctx.globalAlpha = 0.52;
-    ctx.drawImage(glowCanvas, 0, 0, w, h);
+    ctx.globalAlpha = 0.34;
+    ctx.drawImage(glowCanvasA, offsetX, offsetY, drawW, drawH);
+    ctx.globalAlpha = 0.42;
+    ctx.drawImage(glowCanvasB, offsetX, offsetY, drawW, drawH);
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = "source-over";
     ctx.restore();
