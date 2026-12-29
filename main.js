@@ -48,18 +48,19 @@
     calyx: [212, 224, 96],
     stem: [122, 198, 92],
     leaf: [68, 152, 82],
-    title: [244, 232, 254],
-    titleAccent: [255, 196, 224],
+    title: [244, 236, 255],
+    titleAccentLow: [255, 152, 202],
+    titleAccentHigh: [255, 236, 222],
   };
 
-  // Animation timeline (seconds)
-  const LOOP_DURATION = 12.2;
-  const T_TITLE_HOLD = 1.05;
-  const T_TITLE_END = 1.95;
-  const T_BLOOM_START = 1.35;
-  const T_WIND_START = 6.2;
-  const T_WIND_END = 9.5;
-  const T_TITLE_IN_START = 8.2;
+  // Animation timeline (seconds) — generous readable hold on "I love you / Badet"
+  const LOOP_DURATION = 13.0;
+  const T_TITLE_HOLD = 1.65;
+  const T_TITLE_END = 2.55;
+  const T_BLOOM_START = 1.95;
+  const T_WIND_START = 6.8;
+  const T_WIND_END = 10.1;
+  const T_TITLE_IN_START = 8.8;
 
   let animTime = 0;
   let lastTs = 0;
@@ -761,6 +762,8 @@
       const data = mctx.getImageData(0, 0, COLS, ROWS).data;
       let minC = COLS;
       let maxC = 0;
+      let minR = ROWS;
+      let maxR = 0;
       const raw = [];
 
       for (let row = 0; row < ROWS; row++) {
@@ -769,11 +772,14 @@
           if (a < 0.16) continue;
           if (col < minC) minC = col;
           if (col > maxC) maxC = col;
+          if (row < minR) minR = row;
+          if (row > maxR) maxR = row;
           raw.push({ col, row, a });
         }
       }
 
       const spanC = Math.max(1, maxC - minC);
+      const spanR = Math.max(1, maxR - minR);
       for (const item of raw) {
         const idx = item.row * COLS + item.col;
         cells.push({
@@ -782,6 +788,7 @@
           alpha: item.a,
           lineIdx: line.lineIdx,
           normX: (item.col - minC) / spanC,
+          normY: (item.row - minR) / spanR,
           randA: cellRandA[idx],
           randB: cellRandB[idx],
         });
@@ -813,7 +820,18 @@
 
     for (let i = 0; i < titleCells.length; i++) {
       const c = titleCells[i];
-      const baseColor = c.lineIdx === 1 ? palette.titleAccent : palette.title;
+      let br, bg, bb;
+      if (c.lineIdx === 1) {
+        // Warm rose-pink to pearl-gold diagonal gradient across "Badet"
+        const gradT = clamp((1 - c.normY) * 0.65 + c.normX * 0.35, 0, 1);
+        br = lerp(palette.titleAccentLow[0], palette.titleAccentHigh[0], gradT);
+        bg = lerp(palette.titleAccentLow[1], palette.titleAccentHigh[1], gradT);
+        bb = lerp(palette.titleAccentLow[2], palette.titleAccentHigh[2], gradT);
+      } else {
+        br = palette.title[0];
+        bg = palette.title[1];
+        bb = palette.title[2];
+      }
 
       // Subtle diagonal shimmer gliding across the serif curves (seamless across loop wrap)
       const wave = 0.84 + 0.16 * Math.sin(sheenPhase - c.col * 0.075 + c.row * 0.12);
@@ -821,15 +839,7 @@
       if (mode === "hold") {
         const lum = clamp(c.alpha * wave, 0, 1);
         const ch = TITLE_RAMP[Math.min(rampMax, Math.floor(lum * rampMax))];
-        plotTitleCell(
-          c.col,
-          c.row,
-          ch,
-          baseColor[0] * lum,
-          baseColor[1] * lum,
-          baseColor[2] * lum,
-          lum
-        );
+        plotTitleCell(c.col, c.row, ch, br * lum, bg * lum, bb * lum, lum);
         continue;
       }
 
@@ -864,9 +874,9 @@
           ch = TITLE_RAMP[Math.min(rampMax, Math.floor(lum * rampMax))];
         }
 
-        const r = lerp(baseColor[0], 255, glint) * lum;
-        const g = lerp(baseColor[1], 246, glint) * lum;
-        const b = lerp(baseColor[2], 255, glint) * lum;
+        const r = lerp(br, 255, glint) * lum;
+        const g = lerp(bg, 246, glint) * lum;
+        const b = lerp(bb, 255, glint) * lum;
         plotTitleCell(col, row, ch, r, g, b, lum);
         continue;
       }
@@ -893,9 +903,9 @@
           ? DUST_CRUMBLE[Math.floor(localT * DUST_CRUMBLE.length)]
           : TITLE_RAMP[Math.min(rampMax, Math.floor(lum * rampMax))];
 
-      const r = lerp(baseColor[0], 255, pull * 0.35) * lum;
-      const g = lerp(baseColor[1], 210, pull * 0.35) * lum;
-      const b = lerp(baseColor[2], 235, pull * 0.35) * lum;
+      const r = lerp(br, 255, pull * 0.35) * lum;
+      const g = lerp(bg, 210, pull * 0.35) * lum;
+      const b = lerp(bb, 235, pull * 0.35) * lum;
       plotTitleCell(col, row, ch, r, g, b, lum);
     }
   }
