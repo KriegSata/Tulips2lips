@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="440" height="76" viewBox="0 0 440 76" role="img" aria-label="Tulips2lips">
+  <rect x="0" y="0" width="440" height="76" rx="2" fill="#08060A" stroke="#2A1822" stroke-width="1"/>
+  <line x1="64" y1="58" x2="376" y2="58" stroke="#F472B6" stroke-width="1" stroke-opacity="0.45"/>
+  <circle cx="220" cy="58" r="2.2" fill="#F9A8D4"/>
+  <text x="220" y="46" text-anchor="middle" fill="#F9A8D4" font-family="Georgia, 'Times New Roman', serif" font-style="italic" font-size="38" letter-spacing="2">Tulips2lips</text>
+</svg>
