@@ -31,7 +31,7 @@
   </p>
 
   <br />
-  <img src="docs/preview-banner.svg" alt="Tulips2lips Preview Banner: glowing crimson, rose, and gold 3D ASCII tulip silhouette with wind dust dissolve and 13-second loop timeline" width="100%" />
+  <img src="docs/preview-banner.png" alt="Tulips2lips Preview Banner: glowing crimson, rose, and gold 3D ASCII tulip silhouette with wind dust dissolve and 13-second loop timeline" width="100%" />
 </div>
 
 ---
