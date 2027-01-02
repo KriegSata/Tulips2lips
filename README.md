@@ -2,7 +2,9 @@
 
 A 3D ASCII blooming tulip animation rendered directly on an HTML5 `<canvas>` with zero dependencies. It loops through a glowing serif title reveal (`"I love you / Badet"`), a blooming parametric 3D tulip with soft phosphor bloom, and a wind-blown dust particle dissolve.
 
-**Live demo:** <https://kriegsata.github.io/Tulips2lips/>
+[![Live Demo](https://img.shields.io/badge/Live_Demo-Open_Site-c41e3a?style=for-the-badge&logo=githubpages&logoColor=white)](https://kriegsata.github.io/Tulips2lips/)
+
+> **Live Site:** <https://kriegsata.github.io/Tulips2lips/>
 
 ## Key Features
 
